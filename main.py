@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.table import Table
 
 from models.lot import AuctionResult
-from pipeline import aggregator, costs, downloader, extractor, ocr, screenshotter
+from pipeline import aggregator, costs, downloader, extractor, history, ocr, screenshotter
 from pipeline import transcriber as transcriber_mod
 from pipeline.checkpoint import write_json
 from pipeline.transcript_quality import check_transcript
@@ -56,6 +56,11 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
     default="output",
     show_default=True,
     help="Base directory for all outputs.",
+)
+@click.option(
+    "--sqlite-db",
+    type=click.Path(dir_okay=False, resolve_path=True, path_type=Path),
+    help="Save completed results to a dedicated SQLite history file.",
 )
 @click.option(
     "--transcriber",
@@ -145,6 +150,7 @@ def cli(
     stop_on_error,
     provider,
     output_dir,
+    sqlite_db,
     transcriber,
     whisper_model,
     cpp_model,
@@ -161,6 +167,12 @@ def cli(
     batch_urls = _load_batch_urls(urls, batch_file)
     if not batch_urls:
         raise click.UsageError("Provide at least one YouTube URL or use --batch-file.")
+
+    if sqlite_db is not None:
+        try:
+            history.initialize(sqlite_db)
+        except history.HistoryError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     is_batch = batch_file is not None or len(batch_urls) > 1
     if is_batch:
@@ -181,6 +193,7 @@ def cli(
             show_table=show_table,
             batch_name=batch_name,
             stop_on_error=stop_on_error,
+            sqlite_db=sqlite_db,
         )
         if report["totals"]["failed"]:
             raise click.ClickException(
@@ -188,7 +201,7 @@ def cli(
             )
         return
 
-    _run_single_url(
+    result = _run_single_url(
         batch_urls[0],
         provider=provider,
         output_dir=output_dir,
@@ -204,6 +217,12 @@ def cli(
         show_summary=show_summary,
         show_table=show_table,
     )
+    if sqlite_db is not None:
+        try:
+            history.save(sqlite_db, result)
+        except history.HistoryError as exc:
+            raise click.ClickException(str(exc)) from exc
+        console.print(f"  SQLite history: {sqlite_db}", markup=False)
 
 
 def _run_single_url(
@@ -326,7 +345,7 @@ def _run_single_url(
         client=client,
         prompt_path=PROMPTS_DIR / "extraction.txt",
         output_path=run_dir / f"lots_{video_id}.json",
-        verify_prompt_path=PROMPTS_DIR / "verify.txt",
+        settlement_prompt_path=PROMPTS_DIR / "settlement.txt",
     )
     _done(t0)
 
@@ -431,6 +450,7 @@ def _run_batch(
     stop_on_error,
     frame_sampling="interval",
     safety_interval=60,
+    sqlite_db=None,
 ):
     output_root = Path(output_dir)
     report_dir = _batch_report_dir(output_root, batch_name)
@@ -463,6 +483,8 @@ def _run_batch(
                 show_summary=show_summary,
                 show_table=show_table,
             )
+            if sqlite_db is not None:
+                history.save(sqlite_db, result)
         except Exception as exc:
             console.print(f"  [red]Failed:[/red] {exc}\n")
             items.append(_batch_failure_item(index, url, exc))
@@ -503,8 +525,12 @@ def _batch_success_item(index: int, result: AuctionResult, output_root: Path) ->
         "auctioneer_display": _infer_auctioneer(result.auctioneer, result.notes),
         "total_lots": summary.get("total_lots", 0),
         "total_animals": summary.get("total_animals", 0),
+        "lots_with_unknown_headcount": summary.get("lots_with_unknown_headcount", 0),
         "sold": summary.get("sold", 0),
         "not_sold": summary.get("not_sold", 0),
+        "unknown_sale_status": summary.get("unknown_sale_status", 0),
+        "priced_lots": summary.get("priced_lots", 0),
+        "priced_animals": summary.get("priced_animals", 0),
         "avg_price": summary.get("avg_price", 0),
         "cost_usd": result.cost_usd,
         "top_category": top_category,
@@ -586,8 +612,12 @@ def _build_batch_report(batch_name: str, items: list[dict]) -> dict:
             "failed": len(failures),
             "lots": sum(item.get("total_lots", 0) for item in successes),
             "animals": sum(item.get("total_animals", 0) for item in successes),
+            "lots_with_unknown_headcount": sum(item.get("lots_with_unknown_headcount", 0) for item in successes),
             "sold": sum(item.get("sold", 0) for item in successes),
             "not_sold": sum(item.get("not_sold", 0) for item in successes),
+            "unknown_sale_status": sum(item.get("unknown_sale_status", 0) for item in successes),
+            "priced_lots": sum(item.get("priced_lots", 0) for item in successes),
+            "priced_animals": sum(item.get("priced_animals", 0) for item in successes),
             "cost_usd": round(sum(item.get("cost_usd") or 0.0 for item in successes), 6),
         },
         "comparison": comparison,
@@ -630,8 +660,11 @@ def _format_batch_markdown(report: dict) -> str:
         f"- Failed: {totals['failed']}",
         f"- Lots: {totals['lots']}",
         f"- Animals: {totals['animals']}",
+        f"- Lots with unknown headcount: {totals.get('lots_with_unknown_headcount', 0)}",
         f"- Sold: {totals['sold']}",
         f"- Not sold: {totals['not_sold']}",
+        f"- Unknown sale status: {totals.get('unknown_sale_status', 0)}",
+        f"- Confirmed price coverage: {totals.get('priced_lots', 0)} sold lots / {totals.get('priced_animals', 0)} animals",
         "",
         "## Comparison",
         "",
@@ -658,7 +691,9 @@ def _format_batch_markdown(report: dict) -> str:
     )
     for item in report["items"]:
         if item["status"] == "success":
-            avg_price = f"{item.get('avg_price', 0):.2f}"
+            avg_price = f"{item['avg_price']:.2f}" if item.get("avg_price") else "-"
+            if item.get("priced_lots"):
+                avg_price += f" ({item['priced_lots']} lots / {item['priced_animals']} animals)"
             lines.append(
                 "| success "
                 f"| {_markdown_cell(item.get('video_id'))} "
@@ -825,25 +860,27 @@ def _calculate_summary(lots: list) -> dict:
     from collections import Counter, defaultdict
 
     total_lots = len(lots)
-    total_animals = sum(lot.num_animals for lot in lots)
+    total_animals = sum(lot.num_animals or 0 for lot in lots)
 
     # Count by sex
     sex_animals = {}
     for sex in ["macho", "fêmea", "misto"]:
-        animals = sum(lot.num_animals for lot in lots if lot.sex == sex)
+        animals = sum(lot.num_animals or 0 for lot in lots if lot.sex == sex)
         if animals > 0:
             sex_animals[sex] = animals
 
     # Animal count by category (all categories, sorted by count desc)
     cat_counter = Counter()
     for lot in lots:
-        cat_counter[lot.category] += lot.num_animals
+        if lot.num_animals:
+            cat_counter[lot.category or "categoria indefinida"] += lot.num_animals
     category_animals = dict(cat_counter.most_common())
 
     # Price statistics
     priced_lots = [
         lot for lot in lots
-        if lot.unit_price and lot.unit_price > 0 and lot.num_animals > 0
+        if lot.sold is True and not lot.price_needs_review
+        and lot.unit_price and lot.unit_price > 0 and lot.num_animals and lot.num_animals > 0
     ]
     priced_animals = sum(lot.num_animals for lot in priced_lots)
     avg_price = (
@@ -855,8 +892,9 @@ def _calculate_summary(lots: list) -> dict:
     cat_price_totals: dict = defaultdict(float)
     cat_priced_animals: dict = defaultdict(int)
     for lot in priced_lots:
-        cat_price_totals[lot.category] += lot.unit_price * lot.num_animals
-        cat_priced_animals[lot.category] += lot.num_animals
+        if lot.category:
+            cat_price_totals[lot.category] += lot.unit_price * lot.num_animals
+            cat_priced_animals[lot.category] += lot.num_animals
     category_prices = {
         cat: cat_price_totals[cat] / cat_priced_animals[cat]
         for cat in cat_price_totals
@@ -869,12 +907,16 @@ def _calculate_summary(lots: list) -> dict:
     return {
         "total_lots": total_lots,
         "total_animals": total_animals,
+        "lots_with_unknown_headcount": sum(lot.num_animals is None for lot in lots),
         "sex_animals": sex_animals,
         "category_animals": category_animals,
         "avg_price": avg_price,
         "category_prices": category_prices,
         "sold": sold,
         "not_sold": not_sold,
+        "unknown_sale_status": total_lots - sold - not_sold,
+        "priced_lots": len(priced_lots),
+        "priced_animals": priced_animals,
     }
 
 
@@ -901,12 +943,15 @@ def _print_summary(summary: dict) -> None:
         f"  Lotes: {summary['total_lots']}"
         f"  |  Vendidos: {summary.get('sold', 0)}"
         f"  |  Não vendidos: {summary.get('not_sold', 0)}"
+        f"  |  Indefinidos: {summary.get('unknown_sale_status', 0)}"
     )
 
     # Animais line
     sex = summary.get("sex_animals", {})
     sex_str = "  |  ".join(f"{k.title()}: {v}" for k, v in sex.items())
     console.print(f"  Animais: {summary['total_animals']}" + (f"  |  {sex_str}" if sex_str else ""))
+    if summary.get("lots_with_unknown_headcount"):
+        console.print(f"  Lotes sem quantidade: {summary['lots_with_unknown_headcount']}")
 
     # Category animal-count lines (male / female / other)
     male_str = _cat_animal_str(_MALE_CATEGORIES)
@@ -923,7 +968,10 @@ def _print_summary(summary: dict) -> None:
 
     # Overall avg price
     if summary.get("avg_price"):
-        console.print(f"  Preço Médio: R$ {summary['avg_price']:,.2f} / cabeça")
+        console.print(
+            f"  Preço médio de arremate: R$ {summary['avg_price']:,.2f} / cabeça"
+            f" ({summary['priced_lots']} lotes / {summary['priced_animals']} animais)"
+        )
 
     # Avg price by category — same M/F split to keep lines short and aligned
     male_price_str = _cat_price_str(_MALE_CATEGORIES)
@@ -962,6 +1010,7 @@ def _clear_cache(run_dir: Path, video_id: str) -> None:
         f"ocr_results_{video_id}.json",
         f"lots_{video_id}.json",
         f"lots_{video_id}.windows.json",
+        f"lots_{video_id}.quality.json",
         f"metadata_{video_id}.json",
         f"result_{video_id}.json",
     ]:
@@ -994,6 +1043,10 @@ def _print_table(lots) -> None:
     for lot in sorted_lots:
         age = f"{lot.age_months}m" if lot.age_months else "-"
         price = f"{lot.unit_price:,.2f}" if lot.unit_price else "-"
+        if lot.price_needs_review:
+            price += " (em revisão)" if lot.unit_price else " (valor incerto)"
+        elif lot.unit_price and lot.sold is not True:
+            price += " (lance)"
         if lot.sold is True:
             sold = "[green]✓[/green]"
         elif lot.sold is False:
@@ -1002,11 +1055,11 @@ def _print_table(lots) -> None:
             sold = "-"
         table.add_row(
             str(lot.lot_number),
-            lot.sex,
-            lot.category,
-            str(lot.num_animals),
+            lot.sex or "-",
+            lot.category or "-",
+            str(lot.num_animals) if lot.num_animals is not None else "-",
             age,
-            lot.breed,
+            lot.breed or "-",
             price,
             sold,
             lot.timestamp_start or "-",

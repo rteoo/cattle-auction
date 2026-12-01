@@ -1,5 +1,31 @@
 # Changelog
 
+## [2.1.0] — 2026-11-20
+
+### Added
+
+- Save completed single-video and batch results to a dedicated SQLite file with `--sqlite-db`. Reruns update one video's snapshot while JSON and checkpoints remain available.
+- Query confirmed per-head prices by date, city, auctioneer, farm, and cattle category. The history stores prices in integer BRL cents and preserves exact lot labels.
+- Run the CLI on Oracle through the Coolify Compose bundle, with a persistent output volume and on-demand jobs. To enable SQLite on Oracle, select the v2.1.0 tag and its exact commit in the deployment settings.
+
+### Compatibility
+
+- SQLite is opt-in and uses Python's standard library. RapidOCR remains locked at 1.4.4.
+
+## [2.0.0] — 2026-11-20
+
+### Breaking change
+
+- New JSON exports write `lot_number` as a string. This preserves the exact lot label, including leading zeros and letter suffixes. For example, `"0"`, `"00"`, `"11A"`, and `"08B"` are distinct. Existing numeric checkpoints can still be read. Update consumers that require an integer before upgrading.
+
+### Extraction and reliability
+
+- Check OCR lot labels against nearby auction-board markers without requiring a fixed screen layout. The locked OCR engine is RapidOCR 1.4.4.
+- Recheck uncertain sale status and hammer prices against local transcript and OCR evidence. Preserve unknown values when the evidence is insufficient.
+- Improve window validation and benchmark reporting so missing evidence and rejected rows can be audited.
+- Use GPT-6 Luna with medium reasoning by default for OpenAI extraction.
+- Use the locked yt-dlp EJS dependency and supported JavaScript runtime for YouTube downloads.
+
 ## [1.3.2] — 2026-05-13
 
 Batch workflow release focused on faster multi-video processing and richer comparison output.

@@ -5,9 +5,13 @@ import re
 import statistics
 from pathlib import Path
 
-from models.lot import Lot, coerce_price_value
+from pydantic import ValidationError
+
+from models.lot import Lot, coerce_price_value, lot_number_sort_key, price_to_cents
 from pipeline.aggregator import Window
+from pipeline.board_evidence import filter_unmarked_lot_ids, finalize_board_evidence
 from pipeline.checkpoint import write_json
+from pipeline.settlement import reconcile_settlements
 
 # Number of windows from the start to scan for auction metadata
 _METADATA_WINDOWS = 3
@@ -20,10 +24,11 @@ _DEFAULT_MODELS = {
 
 
 class LLMClient:
-    def __init__(self, provider: str, model: str | None = None):
+    def __init__(self, provider: str, model: str | None = None, *, reasoning_effort: str | None = None):
         self.provider = provider
         provider_default = default_model(provider)
         self.model = model or provider_default
+        self.reasoning_effort = reasoning_effort
         # Running token-usage counters. Callers can read these after
         # processing (e.g. to estimate $ cost from published per-token prices).
         self.input_tokens = 0
@@ -44,26 +49,50 @@ class LLMClient:
                 base_url="https://openrouter.ai/api/v1",
             )
 
-    def complete(self, system: str, user: str, max_retries: int = 3) -> str:
+    def complete_lots(self, system: str, user: str) -> str:
+        if self.provider != "openai":
+            return self.complete(system, user)
+        schema = Lot.model_json_schema()
+        for field_schema in schema["properties"].values():
+            field_schema.pop("default", None)
+        schema["required"] = list(schema["properties"])
+        schema["additionalProperties"] = False
+        return self.complete(
+            system + '\nNesta chamada, retorne o array dentro de um objeto {"lots": [...]} conforme o esquema.',
+            user,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "lot_window",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"lots": {"type": "array", "items": schema}},
+                        "required": ["lots"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        )
+
+    def complete_settlements(self, system: str, user: str) -> str:
+        options = {"response_format": {"type": "json_object"}} if self.provider == "openai" else {}
+        return self.complete(system, user, **options)
+
+    def complete(self, system: str, user: str, max_retries: int = 3, **request_options) -> str:
         import time as _time
 
-        if self.model == "gpt-6-luna" and self.provider == "openai":
-            # Luna's cap includes reasoning tokens as well as the JSON output.
-            completion_options = {"max_completion_tokens": 8192, "reasoning_effort": "medium"}
-        elif self.provider == "openai":
-            completion_options = {"max_completion_tokens": 4096}
-        else:
-            completion_options = {"max_tokens": 4096}
-
+        # openai and openrouter share the same SDK interface.
         for attempt in range(max_retries + 1):
             try:
                 resp = self._client.chat.completions.create(
                     model=self.model,
+                    **self.completion_options(),
                     messages=[
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
-                    **completion_options,
+                    **request_options,
                 )
                 # Track usage — both providers return `usage` in the response.
                 # Missing usage (rare) → count the call but no token delta.
@@ -72,10 +101,10 @@ class LLMClient:
                     self.input_tokens += resp.usage.prompt_tokens or 0
                     self.output_tokens += resp.usage.completion_tokens or 0
                 choice = resp.choices[0]
-                if choice.finish_reason == "length":
-                    raise RuntimeError(f"{self.model} reached its completion token limit.")
+                if choice.finish_reason != "stop" or getattr(choice.message, "refusal", None):
+                    raise ValueError(f"LLM did not provide a complete response ({choice.finish_reason})")
                 if not choice.message.content:
-                    raise RuntimeError(f"{self.model} returned no completion text.")
+                    raise ValueError("LLM response has no text")
                 return choice.message.content
             except Exception as e:
                 if "429" in str(e) and attempt < max_retries:
@@ -84,6 +113,14 @@ class LLMClient:
                     _time.sleep(wait)
                     continue
                 raise
+
+    def completion_options(self) -> dict:
+        if self.provider == "openai" and (self.model == "gpt-6-luna" or self.reasoning_effort):
+            # This cap includes reasoning tokens and visible output.
+            return {"max_completion_tokens": 8192, "reasoning_effort": self.reasoning_effort or "medium"}
+        if self.provider == "openai":
+            return {"max_completion_tokens": 4096}
+        return {"max_tokens": 4096}
 
 
 # Heuristic for catching runaway hallucinations in a single window.
@@ -98,6 +135,7 @@ def extract_lots(
     prompt_path: Path,
     output_path: Path,
     verify_prompt_path: Path | None = None,
+    settlement_prompt_path: Path | None = None,
 ) -> list[Lot]:
     """Process each window with the LLM, deduplicate, and save lots.json.
 
@@ -107,25 +145,37 @@ def extract_lots(
     discarding the price.
     """
     system_prompt = prompt_path.read_text(encoding="utf-8")
+    quality_path = output_path.with_suffix(".quality.json")
+    if not windows:
+        write_json(quality_path, {"status": "missing_evidence", "windows": []})
+        raise RuntimeError("Lot extraction incomplete: no audio or OCR evidence windows.")
     verify_prompt = (
         verify_prompt_path.read_text(encoding="utf-8")
         if verify_prompt_path is not None
         else None
     )
+    settlement_prompt = (settlement_prompt_path.read_text(encoding="utf-8")
+                         if settlement_prompt_path is not None else None)
     provenance = _stage_provenance(
         "lots",
         client,
         system_prompt,
         windows,
-        extra={"verify_prompt": verify_prompt},
+        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 5},
     )
-    cached = _load_cached_checkpoint(output_path, provenance, _load, "Lots")
-    if cached is not None:
+    cached = _load_cached_checkpoint(output_path, provenance, _load, "Lots", allow_legacy=False)
+    try:
+        cached_quality = _load_metadata_checkpoint(quality_path) if cached is not None else None
+    except (OSError, ValueError):
+        cached_quality = None
+    if (cached is not None and cached_quality and cached_quality.get("provenance") == provenance
+            and cached_quality.get("status") == "complete"):
         return cached
 
-    lots_by_number: dict[int, Lot] = {}
+    lots_by_number: dict[str, Lot] = {}
     total = len(windows)
     failed_windows = 0
+    window_report = []
 
     # Per-window results survive a failed run, so a retry only pays for the
     # windows that did not finish. They are bound to the same provenance as
@@ -140,13 +190,18 @@ def extract_lots(
             for lot in completed[i]:
                 _merge(lots_by_number, lot)
             print(f"  Window {i}/{total}: {window.label} (saved), {len(lots_by_number)} total so far.")
+            window_report.append({"index": i, "label": window.label,
+                                  "status": "complete" if completed[i] else "empty"})
             continue
 
-        already_found = sorted(lots_by_number.keys())
-        already_str = str(already_found) if already_found else "nenhum ainda"
+        record = {"index": i, "label": window.label}
+        window_report.append(record)
+        if not window.combined_text.strip() or window.combined_text.strip() == "(sem conteúdo)":
+            record["status"] = "missing_evidence"
+            failed_windows += 1
+            continue
 
         user_content = (
-            f"Lotes já encontrados (não repetir): {already_str}\n\n"
             f"Segmento [{window.label}]:\n\n"
             f"{window.combined_text}"
         )
@@ -154,10 +209,12 @@ def extract_lots(
         print(f"  Extracting window {i}/{total}: {window.label}")
 
         try:
-            response = client.complete(system_prompt, user_content)
+            response = getattr(client, "complete_lots", client.complete)(system_prompt, user_content)
             new_lots = _parse_response(response)
         except Exception as e:
             print(f"  WARNING: LLM call failed for window {i}: {e}")
+            record["status"] = "rejected" if isinstance(e, ValueError) else "failed"
+            record["error"] = str(e)[:400] if isinstance(e, ValueError) else type(e).__name__
             failed_windows += 1
             continue
 
@@ -176,8 +233,12 @@ def extract_lots(
                 if l.lot_number in existing or _lot_has_window_support(l.lot_number, window)
             ]
             if not new_lots:
-                print("    All were unsupported new numbers; dropping the window's output.")
+                print("    All were unsupported new numbers; extraction must retry this window.")
+                record.update(status="rejected", error="All candidate lots lacked evidence in this window.")
+                failed_windows += 1
+                continue
 
+        record["status"] = "complete" if new_lots else "empty"
         completed[i] = new_lots
         _save_window_progress(progress_path, provenance, completed)
         for lot in new_lots:
@@ -185,12 +246,23 @@ def extract_lots(
 
         print(f"    -> {len(new_lots)} lot(s) found, {len(lots_by_number)} total so far.")
 
+    write_json(quality_path, {
+        "status": "incomplete" if failed_windows or settlement_prompt else "complete",
+        "provenance": provenance,
+        "windows": window_report,
+    })
     if failed_windows:
         raise RuntimeError(
             f"Lot extraction incomplete: {failed_windows} of {total} window(s) failed; "
-            "no final checkpoint was written. Finished windows are saved and "
+            f"see {quality_path.name}. No final checkpoint was written. Finished windows are saved and "
             "will not be re-sent on the next run."
         )
+
+    before_marker_check = len(lots_by_number)
+    lots_by_number = filter_unmarked_lot_ids(lots_by_number, windows)
+    rejected_unmarked = before_marker_check - len(lots_by_number)
+    if rejected_unmarked:
+        print(f"  Filtered {rejected_unmarked} OCR lot ID(s) with no board or audio support.")
 
     # Finalize: apply statistical outlier filter + re-check invariants
     # + fill any missing total deterministically.
@@ -208,7 +280,8 @@ def extract_lots(
     # Bounds are computed from all unit_prices surviving the merge, so they
     # represent the auction's own distribution — no hard-coded reference.
     observed_prices = [
-        lot.unit_price for lot in lots_by_number.values() if lot.unit_price
+        lot.unit_price for lot in lots_by_number.values()
+        if lot.unit_price and (settlement_prompt is None or (lot.sold is True and not lot.price_needs_review))
     ]
     bounds = _compute_price_bounds(observed_prices)
     lo, hi = bounds
@@ -228,7 +301,7 @@ def extract_lots(
     # the outlier by re-examining the transcript+OCR around that lot's
     # timestamp. This recovers legitimate high-priced touros that the
     # statistical filter would otherwise discard.
-    if verify_prompt is not None and math.isfinite(hi):
+    if settlement_prompt is None and verify_prompt is not None and math.isfinite(hi):
         flagged = [
             (num, lot) for num, lot in lots_by_number.items()
             if lot.unit_price is not None and (lot.unit_price < lo or lot.unit_price > hi)
@@ -278,25 +351,54 @@ def extract_lots(
     # `_sanity_check(lot, bounds=bounds)`, undoing the verification. So for
     # lots that survived verification, skip the bounds check — they're trusted.
     confirmed_lot_numbers = set()
-    if verify_prompt is not None:
+    if settlement_prompt is None and verify_prompt is not None:
         confirmed_lot_numbers = {
             num for num, lot in lots_by_number.items()
             if lot.unit_price is not None and (lot.unit_price < lo or lot.unit_price > hi)
         }
 
+    settlement_path = output_path.with_suffix(".settlement.json")
+    if settlement_prompt is not None:
+        observed_states = {}
+        for window_lots in completed.values():
+            for observation in window_lots:
+                if observation.sold is not None:
+                    observed_states.setdefault(observation.lot_number, set()).add(observation.sold)
+        disputed = {label for label, states in observed_states.items() if len(states) > 1 and label in lots_by_number}
+        updates = reconcile_settlements(lots_by_number, windows, client, settlement_prompt,
+                                        bounds, settlement_path, provenance, disputed)
+        lots_by_number.update(updates)
+        confirmed_lot_numbers.update(updates)
+        for label in disputed - updates.keys():
+            lots_by_number[label] = lots_by_number[label].model_copy(update={
+                "sold": None, "sale_timestamp": None, "price_needs_review": True,
+            })
+
     for lot_number, lot in lots_by_number.items():
         applied_bounds = None if lot_number in confirmed_lot_numbers else bounds
         checked = _sanity_check(lot, bounds=applied_bounds)
-        if checked.total_price is None and checked.unit_price is not None and checked.num_animals:
+        if settlement_prompt is not None:
+            if checked.sold is not True:
+                checked = checked.model_copy(update={"unit_price": None, "total_price": None})
+            elif checked.unit_price == 0:
+                checked = checked.model_copy(update={"unit_price": None, "total_price": None,
+                                                      "price_needs_review": True})
+        if checked.unit_price is not None and checked.num_animals and checked.num_animals > 0:
             data = checked.model_dump()
-            data["total_price"] = round(checked.unit_price * checked.num_animals, 2)
+            data["total_price"] = price_to_cents(checked.unit_price) * checked.num_animals / 100
             checked = Lot(**data)
         lots_by_number[lot_number] = checked
 
-    lots = sorted(lots_by_number.values(), key=lambda l: l.lot_number)
+    if settlement_prompt is not None:
+        lots_by_number = finalize_board_evidence(lots_by_number, windows)
+    lots = sorted(lots_by_number.values(), key=lambda lot: lot_number_sort_key(lot.lot_number))
     _save(lots, output_path)
     _save_checkpoint_provenance(provenance, _checkpoint_meta_path(output_path))
+    write_json(quality_path, {"status": "complete", "provenance": provenance, "windows": window_report,
+                              "rejected_unmarked_ocr_ids": rejected_unmarked})
     progress_path.unlink(missing_ok=True)
+    if settlement_prompt is not None:
+        settlement_path.unlink(missing_ok=True)
     return lots
 
 
@@ -315,12 +417,13 @@ def _verify_lot(
       - "discard"  → evidence doesn't support any specific price; null it
       - None       → verification failed (LLM error / parse error); null it
     """
-    if not lot.timestamp_start:
+    price_timestamp = lot.price_timestamp or lot.timestamp_start
+    if not price_timestamp:
         return None
 
     # Find the window whose interval contains this lot's timestamp.
     try:
-        ts_sec = _parse_hhmmss(lot.timestamp_start)
+        ts_sec = _parse_hhmmss(price_timestamp)
     except (TypeError, ValueError):
         return None
     window = next(
@@ -342,7 +445,7 @@ def _verify_lot(
     lines += [
         f"- Raça: {lot.breed}",
         f"- Preço por cabeça extraído: R$ {lot.unit_price:,.2f}",
-        f"- Timestamp: {lot.timestamp_start}",
+        f"- Timestamp: {price_timestamp}",
         "",
         f"Evidências da janela [{window.label}]:",
         "",
@@ -378,6 +481,8 @@ def _verify_lot(
         return "discard"
     if price is None:
         return "discard"
+    if isinstance(correct_price, (int, float)) and 0 < price < 100:
+        return "discard"  # could be a BR thousands separator lost in JSON
     # If the LLM says confirmed=false but returns the same price, it's effectively
     # a confirm — collapse to the cleaner verdict so the log reads correctly.
     if lot.unit_price is not None and abs(price - lot.unit_price) < 0.01:
@@ -385,19 +490,15 @@ def _verify_lot(
     return price
 
 
-def _lot_has_window_support(lot_number: int, window: Window) -> bool:
+def _lot_has_window_support(lot_number: str, window: Window) -> bool:
     """Return whether the window text directly mentions this lot number."""
     text = window.combined_text
-    num = str(lot_number)
-    padded = num.zfill(2)
+    label = re.escape(str(lot_number))
     patterns = [
-        rf"\bLOTE\s*[:#-]?\s*0*{re.escape(num)}\b",
-        rf"\bLOTE\s*\|\s*[^|\n]*\|\s*VALORPORANIMAL\s*\|\s*0*{re.escape(num)}\b",
-        rf"\|\s*0*{re.escape(num)}\s*\|",
+        rf"\b(?i:LOTE)\s*[:#-]?\s*{label}(?![\w/-]|\.[A-Za-z0-9])",
+        rf"\b(?i:LOTE)\s*\|(?:[^|\n]*\|)*?\s*{label}\s*(?:\||$)",
     ]
-    if padded != num:
-        patterns.append(rf"\bLOTE\s*[:#-]?\s*{re.escape(padded)}\b")
-    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+    return any(re.search(pattern, text, re.MULTILINE) for pattern in patterns)
 
 
 def _parse_hhmmss(ts: str) -> int:
@@ -415,10 +516,14 @@ def _parse_response(response: str) -> list[Lot]:
 
     try:
         data = json.loads(text)
-        if isinstance(data, list):
-            return _validate_lots(data)
     except json.JSONDecodeError:
         pass
+    else:
+        if isinstance(data, dict) and isinstance(data.get("lots"), list):
+            return _validate_lots(data["lots"])
+        if isinstance(data, list):
+            return _validate_lots(data)
+        raise ValueError("LLM response did not contain a valid JSON array")
 
     decoder = json.JSONDecoder()
     # Try every array start so bracketed prose such as "Summary [done]" does
@@ -548,16 +653,51 @@ def _validate_lots(data: list[dict]) -> list[Lot]:
     are NOT applied here — we need all windows' prices to compute them.
     """
     lots = []
-    for item in data:
-        try:
-            lot = Lot(**item)
-        except Exception:
+    rejected = []
+    for index, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            rejected.append(f"row {index}: expected an object")
             continue
-        lots.append(_sanity_check(lot))  # no bounds → shape invariants only
+        try:
+            values = dict(item)
+            basis = values.get("price_basis")
+            if basis in ("per_arroba", "unknown"):
+                fields = ("unit_price", "total_price")
+            elif basis == "lot_total":
+                fields = ("unit_price",)
+            else:
+                fields = ()
+            for field in fields:
+                if values.get(field) is not None and not values.get("raw_price"):
+                    values["raw_price"] = str(values[field])
+                values[field] = None
+            if basis == "unknown" and values.get("raw_price"):
+                values["price_needs_review"] = True
+            for field in ("unit_price", "total_price"):
+                raw = values.get(field)
+                try:
+                    amount = coerce_price_value(raw)
+                except ValueError:
+                    amount = None
+                    values["price_needs_review"] = True
+                if isinstance(raw, (int, float)) and amount is not None and 0 < amount < 100:
+                    amount = None
+                    values["price_needs_review"] = True
+                if (raw is not None and amount is None
+                        and values.get("price_needs_review") and not values.get("raw_price")):
+                    values["raw_price"] = str(raw)
+                values[field] = amount
+            lot = Lot(**values)
+            lots.append(_sanity_check(lot))  # no bounds → shape invariants only
+        except ValidationError as exc:
+            fields = ", ".join(str(error["loc"][0]) for error in exc.errors(include_input=False))
+            rejected.append(f"row {index}: invalid {fields}")
+    if rejected:
+        raise ValueError("Rejected lot rows: " + "; ".join(rejected))
     return lots
 
 
-def _merge(lots_by_number: dict[int, Lot], new_lot: Lot) -> None:
+def _merge(lots_by_number: dict[str, Lot], new_lot: Lot) -> None:
     if new_lot.lot_number not in lots_by_number:
         lots_by_number[new_lot.lot_number] = new_lot
         return
@@ -566,27 +706,35 @@ def _merge(lots_by_number: dict[int, Lot], new_lot: Lot) -> None:
     existing_data = existing.model_dump()
     new_data = new_lot.model_dump()
 
-    # Prices use last-non-null: later windows carry the final hammer price
-    price_fields = {"unit_price", "total_price"}
-    # sold=True is a final determination and always wins
-    sold_existing = existing_data["sold"]
-    sold_new = new_data["sold"]
-    if sold_existing is True or sold_new is True:
-        merged_sold = True
-    elif sold_existing is False and sold_new is None:
-        merged_sold = False  # preserve explicit not-sold over unknown
-    else:
-        merged_sold = sold_new if sold_new is not None else sold_existing
+    price_fields = ("unit_price", "total_price", "raw_price", "price_basis",
+                    "price_needs_review", "price_timestamp")
+    state_rank = {None: 0, False: 1, True: 2}
+    old_rank, new_rank = state_rank[existing.sold], state_rank[new_lot.sold]
+    observation = existing_data
+    if new_rank > old_rank:
+        observation = new_data
+    elif new_rank == old_rank:
+        old_price_time = existing.price_timestamp or ""
+        new_price_time = new_lot.price_timestamp or ""
+        if (any(new_data[field] is not None for field in price_fields[:3])
+                and (not new_price_time or not old_price_time or new_price_time >= old_price_time)):
+            observation = new_data
 
-    merged = {}
-    for k in existing_data:
-        if k == "sold":
-            merged[k] = merged_sold
-        elif k in price_fields:
-            # last-non-null wins for prices (final hammer beats opening ask)
-            merged[k] = new_data[k] if new_data[k] is not None else existing_data[k]
-        else:
-            merged[k] = existing_data[k] if existing_data[k] is not None else new_data[k]
+    merged = {field: existing_data[field] if existing_data[field] is not None else new_data[field]
+              for field in existing_data}
+    for field in (*price_fields, "sold", "sale_timestamp"):
+        merged[field] = observation[field]
+
+    if existing.sold is new_lot.sold:
+        merged["sale_timestamp"] = max(filter(None, (existing.sale_timestamp, new_lot.sale_timestamp)), default=None)
+
+    # Keep disagreements visible and out of confirmed-price statistics.
+    if existing.sold is True and new_lot.sold is True:
+        prices_conflict = (existing.unit_price is not None and new_lot.unit_price is not None
+                           and existing.unit_price != new_lot.unit_price)
+        merged["price_needs_review"] = bool(
+            prices_conflict or existing.price_needs_review or new_lot.price_needs_review
+        )
 
     lots_by_number[new_lot.lot_number] = Lot(**merged)
 
@@ -643,6 +791,7 @@ def _stage_provenance(
         "client": {
             "provider": getattr(client, "provider", type(client).__name__),
             "model": getattr(client, "model", None),
+            "request_options": getattr(client, "completion_options", dict)(),
         },
         "prompt": prompt,
         "windows": [
@@ -670,7 +819,7 @@ def _stage_provenance(
     }
 
 
-def _load_cached_checkpoint(path: Path, provenance: dict, loader, label: str):
+def _load_cached_checkpoint(path: Path, provenance: dict, loader, label: str, *, allow_legacy=True):
     try:
         has_checkpoint = path.is_file() and path.stat().st_size > 0
     except OSError:
@@ -680,6 +829,9 @@ def _load_cached_checkpoint(path: Path, provenance: dict, loader, label: str):
 
     metadata_path = _checkpoint_meta_path(path)
     if not metadata_path.exists():
+        if not allow_legacy:
+            print(f"  {label} checkpoint has no provenance; rebuilding.")
+            return None
         try:
             value = loader(path)
         except (OSError, ValueError, TypeError):

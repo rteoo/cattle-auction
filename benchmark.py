@@ -40,8 +40,7 @@ def download_small(url: str, output_dir: Path, video_id: str) -> tuple[Path, Pat
     if not video_path.exists():
         subprocess.run(
             [
-                "yt-dlp",
-                "--remote-components", "ejs:github",
+                *downloader.yt_dlp_command(),
                 "-o", str(video_path),
                 "-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
                 "--merge-output-format", "mp4",
@@ -162,7 +161,7 @@ def run_extraction(
             client=client,
             prompt_path=PROMPTS_DIR / "extraction.txt",
             output_path=lots_path,
-            verify_prompt_path=PROMPTS_DIR / "verify.txt",
+            settlement_prompt_path=PROMPTS_DIR / "settlement.txt",
         )
     except Exception as e:
         elapsed = time.time() - start_time
@@ -197,7 +196,7 @@ def run_extraction(
 
     # Calculate stats
     total_lots = len(lots)
-    total_animals = sum(l.num_animals for l in lots)
+    total_animals = sum(l.num_animals or 0 for l in lots)
     sold_count = sum(1 for l in lots if l.sold is True)
     unsold_count = sum(1 for l in lots if l.sold is False)
     unknown_sold = sum(1 for l in lots if l.sold is None)
@@ -227,7 +226,7 @@ def run_extraction(
         "lots_with_age": lots_with_age,
         "lots_with_timestamp": lots_with_timestamp,
         "metadata": metadata,
-        "lot_numbers": sorted([l.lot_number for l in lots]),
+        "lot_numbers": [lot.lot_number for lot in lots],
     }
 
     # Save per-model details
