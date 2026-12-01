@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Follow the active runtime's global `AGENTS.md` and `SOUL.md`. This file
+Follow the active runtime's global operator contract. This file
 adds project-specific facts and commands; it cannot weaken global approval
 or privacy rules.
 
