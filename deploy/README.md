@@ -32,18 +32,28 @@ test -w /data
 df -h /data
 ```
 
-Before a paid run, check that Oracle can retrieve formats from a short
-authorized YouTube video. This check makes no Groq or OpenAI calls.
+Run every auction job through `/data/run-auctions` in the worker terminal.
+Pass multiple video URLs to one invocation to process them in order. The
+launcher takes the shared lock at `/data/.auction.lock` for the entire run.
+A second invocation exits with status 75 while a job holds the lock.
 
 ```sh
-python -m yt_dlp --no-remote-components --js-runtimes deno --list-formats 'YOUTUBE_URL'
+/data/run-auctions 'FIRST_YOUTUBE_URL' 'SECOND_YOUTUBE_URL'
 ```
 
-Run one auction at a time. The lock prevents two jobs in this worker from
-writing the same checkpoints concurrently.
+For a newly created `/data` volume, install the launcher once from the
+deployment checkout on the Docker host. Set `CONTAINER` to the exact worker
+container name.
 
 ```sh
-flock -n /data/.auction.lock python /app/main.py --output-dir /data 'YOUTUBE_URL'
+docker exec -i "$CONTAINER" sh -c 'set -C; cat > /data/run-auctions && chmod 755 /data/run-auctions' < deploy/run-auctions.sh
+```
+
+Run any standalone YouTube diagnostics under the same lock. For example,
+check format availability without downloading media or calling Groq or OpenAI.
+
+```sh
+flock -n -E 75 /data/.auction.lock python -m yt_dlp --no-remote-components --js-runtimes deno --list-formats 'YOUTUBE_URL'
 ```
 
 Use a terminal session that stays open for a long job. If interrupted, run the
