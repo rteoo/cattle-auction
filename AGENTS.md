@@ -286,6 +286,12 @@ Do not make the default transcriber local-only; the repo currently optimizes the
 
 ## External Tools And Costs
 
+On the Oracle worker, use `/data/run-auctions` for auction jobs. Pass multiple
+URLs in a single batch so downloads run sequentially. Standalone YouTube
+diagnostics take the same exclusive `/data/.auction.lock`. If the lock is held,
+wait for the active job to finish before starting another. See the
+[Oracle runbook](deploy/README.md).
+
 Be explicit before running commands that can:
 
 - Download multi-hour videos.
