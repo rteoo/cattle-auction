@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import types
 
@@ -24,7 +25,10 @@ def test_ocr_records_screenshot_provenance_and_invalidates_changed_file(monkeypa
     monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.SimpleNamespace(RapidOCR=lambda: reader))
 
     ocr.run_ocr([shot], output)
+    stat = image.stat()
     image.write_bytes(b"two")
+    # Same-size rewrites within one filesystem clock tick can share an mtime.
+    os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
     ocr.run_ocr([shot], output)
 
     assert len(reader.calls) == 2
