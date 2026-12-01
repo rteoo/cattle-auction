@@ -1,10 +1,13 @@
 """Tests for extractor pure-logic functions: _parse_response, _merge, _validate_lots."""
 import json
 
+import httpx2
+import openai
 import pytest
 
 from models.lot import AuctionResult, Lot
 from pipeline.extractor import (
+    LLMClient,
     _parse_response,
     _merge,
     _validate_lots,
@@ -16,6 +19,54 @@ from pipeline.extractor import (
     extract_metadata,
 )
 from pipeline.aggregator import Window
+
+
+@pytest.mark.parametrize(
+    ("provider", "host", "model", "options", "finish_reason"),
+    [
+        ("openai", "api.openai.com", "gpt-6-luna",
+         {"max_completion_tokens": 8192, "reasoning_effort": "medium"}, "stop"),
+        ("openai", "api.openai.com", "gpt-6-luna",
+         {"max_completion_tokens": 8192, "reasoning_effort": "medium"}, "length"),
+        ("openrouter", "openrouter.ai", "google/gemini-2.5-flash-lite", {"max_tokens": 4096}, "stop"),
+    ],
+)
+def test_completion_sends_provider_defaults(monkeypatch, provider, host, model, options, finish_reason):
+    def handle(request):
+        assert request.url.host == host
+        assert request.url.path.endswith("/chat/completions")
+        assert json.loads(request.content) == {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Return JSON."},
+                {"role": "user", "content": "Lote 42"},
+            ],
+            **options,
+        }
+        return httpx2.Response(200, json={
+            "id": "test-completion",
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [
+                {"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", "content": "[]"}}
+            ],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
+        })
+
+    sdk = openai.OpenAI
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-fixture")
+    with httpx2.Client(transport=httpx2.MockTransport(handle)) as http_client:
+        monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: sdk(http_client=http_client, **kwargs))
+        client = LLMClient(provider)
+        if finish_reason == "length":
+            with pytest.raises(RuntimeError, match="completion token limit"):
+                client.complete("Return JSON.", "Lote 42")
+        else:
+            assert client.complete("Return JSON.", "Lote 42") == "[]"
+        assert (client.input_tokens, client.output_tokens, client.n_calls) == (12, 7, 1)
 
 
 # ── _validate_lots ───────────────────────────────────────────────────────────

@@ -17,11 +17,9 @@ VIDEOS = [
 ]
 
 MODELS = [
-    # The two options shipped in production (see pipeline/extractor.py
-    # `_DEFAULT_MODELS`). Reference is Claude running this conversation —
-    # produced manually, saved in bench_results/<video>/REFERENCE_claude/lots.json.
-    ("openrouter", "google/gemini-2.5-flash-lite-preview-09-2025"),
-    ("openai", "gpt-4.1-mini"),
+    # Keep in sync with the current defaults in pipeline/extractor.py.
+    ("openai", "gpt-6-luna"),
+    ("openrouter", "google/gemini-2.5-flash-lite"),
 ]
 
 MAX_PARALLEL = 4  # small matrix (10 runs) — low concurrency is fine
@@ -30,7 +28,7 @@ MAX_PARALLEL = 4  # small matrix (10 runs) — low concurrency is fine
 def run_one(video: str, provider: str, model: str) -> tuple[str, str, str, int]:
     """Spawn run_single.py. Returns (video, model, outcome, returncode)."""
     cmd = [
-        "uv", "run", "python", "bench/run_single.py",
+        "uv", "run", "--frozen", "python", "bench/run_single.py",
         video, provider, model,
     ]
     try:

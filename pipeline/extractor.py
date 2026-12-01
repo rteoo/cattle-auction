@@ -13,23 +13,17 @@ from pipeline.checkpoint import write_json
 _METADATA_WINDOWS = 3
 
 
-# Supported models — picked via benchmark (5 videos × 10 models) against a
-# human reference. See bench/ for the analysis. Two options:
-#
-#   "openrouter" (default): Gemini 2.5 Flash-Lite Preview — best speed/cost
-#                           (~$0.05/video, 13-24s, 92-100% lot coverage).
-#   "openai"      (alt):    GPT-4.1 Mini — best accuracy (100% coverage,
-#                           100% categorical match, 0.1% price MAPE, ~$0.13/video).
 _DEFAULT_MODELS = {
-    "openrouter": "google/gemini-2.5-flash-lite-preview-09-2025",
-    "openai": "gpt-4.1-mini",
+    "openai": "gpt-6-luna",
+    "openrouter": "google/gemini-2.5-flash-lite",
 }
 
 
 class LLMClient:
     def __init__(self, provider: str, model: str | None = None):
         self.provider = provider
-        self.model = model or _DEFAULT_MODELS[provider]
+        provider_default = default_model(provider)
+        self.model = model or provider_default
         # Running token-usage counters. Callers can read these after
         # processing (e.g. to estimate $ cost from published per-token prices).
         self.input_tokens = 0
@@ -50,25 +44,26 @@ class LLMClient:
                 base_url="https://openrouter.ai/api/v1",
             )
 
-        else:
-            raise ValueError(
-                f"Unknown provider: {provider!r}. Use 'openrouter' (default, Gemini 2.5 "
-                f"Flash-Lite) or 'openai' (alt, GPT-4.1 Mini)."
-            )
-
     def complete(self, system: str, user: str, max_retries: int = 3) -> str:
         import time as _time
 
-        # openai and openrouter share the same SDK interface.
+        if self.model == "gpt-6-luna" and self.provider == "openai":
+            # Luna's cap includes reasoning tokens as well as the JSON output.
+            completion_options = {"max_completion_tokens": 8192, "reasoning_effort": "medium"}
+        elif self.provider == "openai":
+            completion_options = {"max_completion_tokens": 4096}
+        else:
+            completion_options = {"max_tokens": 4096}
+
         for attempt in range(max_retries + 1):
             try:
                 resp = self._client.chat.completions.create(
                     model=self.model,
-                    max_tokens=4096,
                     messages=[
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
+                    **completion_options,
                 )
                 # Track usage — both providers return `usage` in the response.
                 # Missing usage (rare) → count the call but no token delta.
@@ -76,7 +71,12 @@ class LLMClient:
                 if resp.usage is not None:
                     self.input_tokens += resp.usage.prompt_tokens or 0
                     self.output_tokens += resp.usage.completion_tokens or 0
-                return resp.choices[0].message.content
+                choice = resp.choices[0]
+                if choice.finish_reason == "length":
+                    raise RuntimeError(f"{self.model} reached its completion token limit.")
+                if not choice.message.content:
+                    raise RuntimeError(f"{self.model} returned no completion text.")
+                return choice.message.content
             except Exception as e:
                 if "429" in str(e) and attempt < max_retries:
                     wait = 2 ** attempt * 5  # 5s, 10s, 20s
