@@ -67,6 +67,8 @@ uv sync --frozen                  # base dependencies
 uv sync --frozen --extra local    # optional: MLX Whisper, Apple Silicon only
 ```
 
+For type checks against installed application libraries, add `--python <runtime-environment>` to the ty command.
+
 ## First use
 
 1. Create a `.env` file in the repository root with the keys for the services
@@ -524,6 +526,15 @@ offline test suite on Linux with Python 3.11.
   are outside the offline test suite and are not exercised in CI.
 
 ## Develop and build
+
+Run Ruff and ty locally with the locked versions. The commands report existing findings. The tools have a separate lock so that frozen pipeline runs retain their existing dependency graph.
+
+```sh
+uv sync --project tools/dev --locked --group dev
+uv run --project tools/dev --locked ruff check pipeline models tests main.py
+uv run --project tools/dev --locked ruff format --check pipeline models tests main.py
+uv run --project tools/dev --locked ty check pipeline models tests main.py
+```
 
 Run the offline test suite from the repository root:
 
