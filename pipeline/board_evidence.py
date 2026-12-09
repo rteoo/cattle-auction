@@ -22,6 +22,7 @@ _INLINE_DESCRIPTION = re.compile(
     rf"^l[0o]te\s*[:#]?\s*(\S+?(?: [a-z])?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}){_DETAIL_SUFFIX}.*)$",
     re.I,
 )
+_CALCULATOR_ROW = re.compile(rf"^l[0o]te\s*(\S+?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}).*)$", re.I)
 _CALCULATOR_RATE = re.compile(r"^VALOR\s*(KG|@)\s*:?\s*(.*)$", re.I)
 _CALCULATOR_AMOUNT = re.compile(r"(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d+[,.]\d{2})")
 _BOARD_WEIGHT = re.compile(r"(?<!\d)(\d{2,4})\s*KG\b", re.I)
@@ -153,6 +154,13 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
     inline = [(i, *match.groups()) for i, token in enumerate(tokens)
               if (match := _INLINE_DESCRIPTION.fullmatch(token)) and (discover or match[1] in labels)]
     calculator_price = None
+    if read_live_label and not inline and not per_head and "VALORKG" in headings:
+        # OCR often joins the animal category to a damaged breed or calf
+        # description. Keep the printed label only if the weight and both
+        # calculator rates independently reconcile to this row's adjacent bid.
+        inline = [(i, *match.groups()) for i, token in enumerate(tokens)
+                  if (match := _CALCULATOR_ROW.fullmatch(token)) and (discover or match[1] in labels)
+                  and _calculator_head_price(tokens, i, match[2])]
     if len(inline) == 1:
         index, label, desc = inline[0]
         try:

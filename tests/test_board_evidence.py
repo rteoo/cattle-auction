@@ -3,6 +3,14 @@ from pipeline.aggregator import Window
 from pipeline.board_evidence import collect_boards, filter_unmarked_lot_ids, finalize_board_evidence, group_offerings
 
 
+def test_damaged_calculator_description_requires_both_rates_to_identify_live_label():
+    row = "L0TE046-07BEZERRAGERS0LANDA149KG | 2420,00 | VALORKG:16,24 | VALOR@:487,25"
+    good = Window(0, 20, "", f"[00:00:05] TELA: {row}")
+    bad = Window(0, 20, "", f"[00:00:10] TELA: {row.replace('487,25', '490,00')}")
+    board, = collect_boards([good, bad], set(), discover=True, read_live_label=True)["046"]
+    assert (board.time, board.price) == (5, 242000)
+
+
 def test_board_cross_check_flags_conflicting_amount_only_on_same_lot():
     lots = {
         "12A": Lot(lot_number="12A", sold=True, unit_price=3800, sale_timestamp="00:01:04"),

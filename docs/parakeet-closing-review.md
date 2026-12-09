@@ -83,6 +83,44 @@ same-frame sale stamp. Record a conflict separately when the sources cannot
 establish the hammer price. Keep cases with no independently known price
 outside the exact-price score.
 
+## Follow-up on the remaining Minas Gerais sales
+
+The follow-up replay held the primary lots, Groq transcript, OCR, audio,
+and review labels fixed. Parakeet ran locally on newly selected clips.
+
+| Reviewed measure | PR #57 | Follow-up |
+|---|---:|---:|
+| Minas Gerais sales matched to the reviewed offering | 46/66 | 57/66 |
+| Minas Gerais sales also within 30 seconds of the reviewed close | 42/66 | 53/66 |
+| Minas Gerais known hammer prices matched exactly | 26/44 | 34/44 |
+| Goiás sales matched to the reviewed offering | 33/34 | 33/34 |
+| Goiás known hammer prices matched exactly | 33/33 | 33/33 |
+
+Three changes account for the gains. First, one transcript can supply the
+amount while the other supplies the closing call. A buyer announcement or
+final count needs a separate confirming cue on the outgoing offering.
+Second, a repeated, priced live board with consistent headcount and category
+can identify a lot missing from the first pass. This recovered lot 43 at
+R$2,870 per head. Third, a calculator row with damaged breed text can
+still identify the printed lot when its weight, per-kg and per-arroba
+figures reconcile to the adjacent per-head amount. This recovered lots 46
+and 308. The price check can also recognize an isolated numeric shorthand
+when the board has visibly risen to the corresponding amount.
+
+All 11 additional reviewed sales met the 30-second closing tolerance.
+Eight additional prices matched in cents. On lot 211 the primary transcript
+gave 3,550 and Parakeet gave 350 near the congratulations. The analyzer
+confirmed the sale and withheld the price. Across both auctions, all five
+reviewed no-sales kept empty prices. Two were identified as unsold and
+three remained unresolved. The Goiás lot records were identical to PR #57.
+
+The Minas Gerais reference still has nine missed sales. Three have a known
+hammer price (lots 2, 0 and 33), and seven other detected sales lack a
+comparable price. Two additional sale calls (lots 42 and 109) fall outside
+the adjudicated closings and are excluded from the reported gains. The
+Minas Gerais examples informed the matching rules. Accuracy on a new
+broadcast layout still requires a held-out auction.
+
 ## How the workflow matches a closing
 
 1. Run the primary transcript, OCR and lot extraction. Use the exact printed
@@ -90,12 +128,14 @@ outside the exact-price score.
 2. For an unresolved offering, select up to two sustained live-board displays.
    Take up to 60 seconds of audio before the last board frame and up to 45 seconds
    after it. Merge overlapping ranges and split them into clips of at most 105
-   seconds. The planner uses OCR and the first-pass lot inventory.
-3. Use Parakeet timestamps to match explicit sale and no-sale speech to the live
-   offering. A close supported by `parabéns` also needs a corroborating buyer
-   announcement or the exact numeric price from the final board nearby. After
-   a board switch, that corroborating cue must precede the switch. A call for
-   the next lot ends the association.
+   seconds. Include first-pass offerings and missing labels with repeated,
+   consistently described live price boards. A new label enters the final
+   output only after the closing review finds an outcome.
+3. Match timestamped closing speech from both transcripts to the live
+   offering. Corroborate congratulations with an amount, buyer announcement,
+   explicit sale or final count. A count requires a stable price at the call
+   and congratulations on the same offering. A call for the next lot ends
+   the association.
 4. Record a hammer price after confirming the sale. A stable board price uses
    two agreeing frames for the same offering. A single late refresh needs the
    same amount in the closing audio. Withhold a price when the evidence is

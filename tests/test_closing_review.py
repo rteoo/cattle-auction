@@ -108,9 +108,69 @@ def test_named_primary_withdrawal_after_switch_blocks_secondary_sale():
 def test_live_board_outside_first_pass_inventory_ends_old_offering(next_frame):
     frames = {_fmt(t): _frame("0210", "5.650") for t in (71, 80, 85, 90)}
     frames.update({_fmt(t): next_frame for t in (93, 99)})
-    (old,) = review_closings([Lot(lot_number="0210")], aggregate([], frames),
-                             lambda start, end: [Segment(95, 97, "Foi vendido por R$ 4.900.")], 190)
+    old, discovered = review_closings([Lot(lot_number="0210")], aggregate([], frames),
+                                      lambda start, end: [Segment(95, 97, "Foi vendido por R$ 4.900.")], 190)
     assert old.sold is None and old.unit_price is None
+    assert (discovered.lot_number, discovered.sold, discovered.unit_price) == ("0212", True, 4900)
+
+
+def test_closing_uses_primary_amount_with_alternate_congratulations():
+    old, _ = _review([Segment(89, 91, "Parabéns!")], primary=[Segment(87, 88, "5.650.")])
+    assert old.sold is True and old.unit_price == 5650
+
+
+def test_buyer_id_cannot_corroborate_the_price():
+    old, _ = _review([Segment(89, 91, "Parabéns!")], primary=[Segment(87, 88, "Comprador 5650.")])
+    assert old.sold is None and old.unit_price is None
+
+
+def test_buyer_announcement_after_switch_cannot_claim_previous_boards_amount():
+    old, _ = _review([Segment(89, 90, "5.650.")],
+                     primary=[Segment(95, 97, "Informa o comprador, é a fazenda.")])
+    assert old.sold is None
+
+
+def test_numeric_shorthand_needs_an_observed_price_increase():
+    speech = [Segment(89, 91, "Parabéns!")]
+    primary = [Segment(87, 88, "5.6")]
+    rising = [(80, "0210", "5.500"), (85, "0210", "5.600"), (90, "0210", "5.600")]
+    old, _ = _review(speech, primary=primary, additional=rising)
+    assert (old.sold, old.unit_price) == (True, 5600)
+    old, _ = _review(speech, primary=primary, additional=[(t, "0210", "5.600") for t in (71, 80, 85, 90)])
+    assert old.sold is None
+
+
+def test_spoken_sale_with_stale_board_and_congratulations_keeps_amount_open():
+    speech = [Segment(87, 88, "Vendeu."), Segment(89, 90, "Parabéns!")]
+    frames = {_fmt(t): _frame("0210", "5.650") for t in (66, 70, 75)}
+    (lot,) = review_closings([Lot(lot_number="0210")], aggregate([], frames), lambda start, end: speech, 190)
+    assert lot.sold and lot.price_needs_review and lot.unit_price is None
+
+
+def test_buyer_named_after_exact_amount_can_confirm_a_closing():
+    old, _ = _review([Segment(89, 91, "Informa o comprador, é a fazenda.")],
+                     primary=[Segment(87, 88, "5.650.")])
+    assert old.sold is True and old.unit_price == 5650
+
+
+def test_final_count_needs_an_independent_closing_cue_on_the_same_board():
+    count = Segment(87, 88, "Uma, duas e foi!")
+    old, _ = _review([count])
+    assert old.sold is None
+    old, _ = _review([count, Segment(89, 90, "Parabéns!")])
+    assert old.sold is True and old.unit_price == 5650
+    old, _ = _review([count, Segment(95, 96, "Parabéns!")])
+    assert old.sold is None
+    old, _ = _review([count, Segment(89, 90, "Parabéns pela transmissão!")])
+    assert old.sold is None
+    old, _ = _review([Segment(79, 80, "Uma, duas e foi!"), Segment(81, 82, "Parabéns!")],
+                     additional=[(85, "0210", "5.800"), (90, "0210", "5.800")])
+    assert old.sold is None and old.unit_price is None
+
+
+def test_board_only_offering_without_a_close_is_not_added():
+    frames = {_fmt(t): _frame("0212", "4.900") for t in (93, 99)}
+    assert review_closings([], aggregate([], frames), lambda start, end: [], 190) == []
 
 
 @pytest.mark.parametrize(("spoken", "expected"), [("5,680", None), ("5,650", 5650)])
@@ -129,6 +189,7 @@ def test_lot_number_before_congratulations_is_not_a_spoken_price():
               unit_price=5650, price_basis="per_head")
     primary = [Segment(87, 89, "Comprou o lote número 0210, parabéns.")]
     assert audit_primary_prices([lot], _windows(primary)) == [lot]
+    assert audit_primary_prices([lot], _windows([Segment(87, 89, "Parabéns, 0210!")])) == [lot]
 
 
 def test_bridge_cannot_claim_another_offerings_confirmed_closing():
