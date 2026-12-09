@@ -7,6 +7,7 @@ from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, T
 
 from pipeline.board_evidence import _ID_TOKEN, _LOT_FIELD, _LOT_MARKER
 from pipeline.checkpoint import write_json
+from pipeline.sale_overlay import read_sold_overlay
 from pipeline.screenshotter import Screenshot
 
 _REGION_SCALE = 2
@@ -22,6 +23,7 @@ def run_ocr(
     confidence_threshold: float = 0.4,
     *,
     region: tuple[int, int, int, int] | None = None,
+    sale_overlay: bool = False,
 ) -> dict[str, list[str]]:
     """
     Run RapidOCR on all screenshots. Returns dict mapping timestamp_str → [text lines].
@@ -51,6 +53,11 @@ def run_ocr(
     provenance = _ocr_provenance(screenshots, confidence_threshold)
     if preparation is not None:
         provenance["preparation"] = preparation
+    full_frame_options = {}
+    if sale_overlay:
+        # Dense full-frame runs can oversubscribe the host's cores in ONNX.
+        full_frame_options = {"intra_op_num_threads": min(2, os.cpu_count() or 1), "inter_op_num_threads": 1}
+        provenance["sale_overlay"] = {"version": 1, **full_frame_options}
     if _valid_checkpoint(output_path):
         metadata_path = _provenance_path(output_path)
         cached_provenance = _load_provenance(metadata_path)
@@ -78,7 +85,7 @@ def run_ocr(
         # ceiling: its default 736px short-side resize allocates large tensors on wide boards.
         region_reader.text_det.limit_side_len = _REGION_DETECTOR_MIN_SIDE
     else:
-        reader = RapidOCR()
+        reader = RapidOCR(**full_frame_options)
 
     frames = []
     total = len(screenshots)
@@ -104,11 +111,17 @@ def run_ocr(
                     raw = _recognize_region(region_reader, shot.path, region, confidence_threshold)
                 if raw is None:
                     if reader is None:
-                        reader = RapidOCR()
+                        reader = RapidOCR(**full_frame_options)
                     raw, _ = reader(str(shot.path))
                     method = "full_frame"
                 else:
                     method = "board_region"
+                if sale_overlay and not any(text.strip().upper() == "VENDIDO" and score >= confidence_threshold
+                                            for _, text, score in raw or []):
+                    overlay_reader = region_reader if region_reader is not None else reader
+                    stamp = read_sold_overlay(overlay_reader, overlay_reader.load_img(str(shot.path)))
+                    if stamp is not None:
+                        raw = [*(raw or []), stamp]
             frame = {
                 "path": str(shot.path),
                 "seconds": shot.seconds,

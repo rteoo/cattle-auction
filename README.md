@@ -130,9 +130,9 @@ uv run --frozen python main.py --batch-file links.txt --batch-name maio-2026 [OP
 | `--transcriber` | `groq` | Transcription backend: `groq`, `mlx`, or `cpp` |
 | `--whisper-model` | `medium` | Model size for `mlx` and `cpp`: `tiny`, `base`, `small`, `medium`, `large-v3` |
 | `--cpp-model` | auto | Path to a ggml model file for whisper.cpp |
-| `--frame-sampling` | `interval` | `interval` samples on a fixed clock; `scene` samples where the lot board changes |
-| `--screenshot-interval` | `30` | Seconds between frames in interval sampling |
-| `--safety-interval` | `60` | Scene sampling: seconds between safety-grid frames added to detections |
+| `--frame-sampling` | `evidence` | Combine a fixed grid with candidates for brief green sale stamps. Choose `interval` for the grid alone or `scene` for board-change sampling with a safety grid. |
+| `--screenshot-interval` | `5` | Seconds between frames in `evidence` or `interval` sampling |
+| `--safety-interval` | `5` | Seconds between safety-grid frames in `scene` sampling |
 | `--ocr-video-height` | `480` | OCR video height: `480` or `720` |
 | `--ocr-region X Y WIDTH HEIGHT` | full frame | Enlarge a calibrated board rectangle 2× for OCR. Frames without a readable lot marker in the rectangle use the full frame. |
 | `--download-only` | off | Cache completed, playable broadcasts and their metadata ahead of analysis. |
@@ -146,8 +146,16 @@ uv run --frozen python main.py --batch-file links.txt --batch-name maio-2026 [OP
 | `--batch-name` | timestamp | Folder name for the batch report under `output/batches/` |
 | `--stop-on-error` | off | Stop a batch at the first failed URL |
 
-Use `--frame-sampling scene` for fewer frames placed closer to lot changes, and
-`--ocr-video-height 720` when small on-screen text is misread at 480p.
+The evidence mode runs a two-frame-per-second visual scan for bright green
+diagonal confirmation stamps in addition to the five-second OCR grid. OCR
+must read `VENDIDO` and the same frame must carry the lot label, quantity
+and a positive per-head price to confirm a stamped sale. Other layouts use
+timestamped board and audio evidence to confirm settlement.
+
+Use `--frame-sampling scene --ocr-region X Y WIDTH HEIGHT` to monitor a known
+board position in a fast catalogue. Use `--ocr-video-height 720` when small
+on-screen text is misread at 480p. Denser sampling can increase OCR time on
+long auctions.
 
 ## Batch runs
 
@@ -184,6 +192,7 @@ Each lot follows this schema:
 ```json
 {
   "lot_number": "08B",
+  "offering_index": 1,
   "sex": "macho",
   "category": "garrote",
   "num_animals": 30,
@@ -192,6 +201,7 @@ Each lot follows this schema:
   "unit_price": 3200.00,
   "total_price": 96000.00,
   "sold": true,
+  "bid_received": true,
   "timestamp_start": "01:24:35",
   "notes": null,
   "sale_timestamp": "01:26:10",
@@ -205,15 +215,21 @@ Each lot follows this schema:
 As of v2.0.0, `lot_number` is a string. Treat `"0"`, `"00"`, `"11A"`, and
 `"08B"` as distinct labels. The lot parser accepts old integer IDs and converts
 them to strings. It cannot recover leading zeros or suffixes that old files
-did not store.
+did not store. The pipeline assigns `offering_index` when repeated live
+boards identify different groups under the same label. The pair identifies
+an offering. Quantity corrections alone stay within one offering.
 
 `sold` is `true` for *arrematado*, `false` for withdrawn or unsold, and `null`
-when the outcome is unclear. The CLI clears `unit_price` and `total_price`
-when there is no confirmed sale. When the per-head price and head count are known, it computes
-`total_price` from `unit_price × num_animals`. For price analysis, check
-`price_needs_review` and consult `raw_price`, `price_basis`, and the evidence
-timestamps when present. The CLI excludes flagged prices from confirmed-price
-statistics.
+when the outcome is unclear. `bid_received` is `false` when the closing
+evidence explicitly says there were no bids, `true` when a bid or sale is
+confirmed, and `null` when bid activity is unclear.
+
+The CLI publishes prices only for a confirmed sale with evidence of the
+accepted amount and its basis. It multiplies a verified per-head price by
+the confirmed quantity when both are available. A documented whole-lot
+sale price is stored in `total_price` with `price_basis: "lot_total"`.
+Unresolved outcomes and sold lots with uncertain prices retain their sale
+status and evidence timestamps where available.
 
 ## SQLite price history
 
@@ -227,6 +243,10 @@ uv run --frozen python main.py --batch-file links.txt --sqlite-db output/auction
 ```
 
 SQLite stores auction metadata in `auctions` and individual records in `lots`.
+History schema v3 adds `offering_index` to the lot key and records
+`bid_received`. Opening a v1 or v2 history upgrades it in one transaction.
+Older versions of the CLI require a backup of the earlier schema to keep
+writing to that history.
 A successful rerun replaces that video's records in one transaction. Other
 videos keep their records. If a database write fails, the CLI reports a failure
 and the JSON result remains available. Rerun with the same options and checkpoint
@@ -327,17 +347,24 @@ to run the same extractor and settlement prompts against an installed
 llama.cpp executable and GGUF model. Each replay directory contains its input
 hashes, output lots, elapsed time and recorded token counts.
 
+The operational shortlist is GPT-6 Luna with medium reasoning, Claude Haiku
+5.5 for a second pass, and Claude Sonnet 5.5 when lower latency justifies the
+additional spend. All seven scored Luna runs used medium. The pilot dropped
+GPT-4.1 mini, Gemini 3.5 Flash-Lite and Gemini 4 Hydrogen from the shortlist
+after missed labels, wrong counts or incomplete clips. Gemini 4 Neon matched
+the scored pairs at higher cost. The benchmark retains those models for
+historical comparisons.
+
 For the seven-clip pilot, `bench.provider_compare` matches the transcript and
-OCR hashes in `extraction_scores.csv` and replays them through Anthropic or
-Google directly. Set `ANTHROPIC_API_KEY`, `GEMINI_API_KEY_FREE` or
-`GEMINI_API_KEY_PAID` for the selected model. Gemini models use their
-assigned key even if the free project hits its quota. The pilot directory
-must also contain the original `evidence/` and `api_usage.csv`. Keep
+OCR hashes in `extraction_scores.csv`. Set `ANTHROPIC_API_KEY` for Claude.
+Historical Gemini replays use their assigned key in `GEMINI_API_KEY_FREE`
+or `GEMINI_API_KEY_PAID`. The pilot directory must also contain the original
+`evidence/` and `api_usage.csv`. Keep
 `direct-provider-results/` there across retries so the spending ledger
 retains all outstanding reservations. Use `--help` to see the supported models.
 
 ```bash
-uv run --frozen python -m bench.provider_compare PILOT --model claude-haiku-5-5 --model gemini-3.5-flash-lite
+uv run --frozen python -m bench.provider_compare PILOT --model claude-haiku-5-5 --model claude-sonnet-5-5
 ```
 
 ### Cattle categories across auctions
@@ -447,8 +474,8 @@ offline test suite on Linux with Python 3.11.
 - **Audio-only recaps:** a sale recap with no lot start or identifying details
   can be linked to the sole matching zero-padded board label. Check the video
   when padded and unpadded labels may refer to separate lots.
-- **Scene sampling:** the adaptive threshold is calibrated on synthetic lot
-  boards, not yet on real broadcasts with live camera feeds behind the overlay.
+- **Scene sampling:** camera motion can trigger changes away from the board.
+  A calibrated board crop and the safety grid help preserve fast transitions.
 - **Arroba prices:** quotes may be retained in `raw_price` with
   `price_basis: "per_arroba"`. The pipeline does not convert them to a price per head.
 - **Cost estimates:** per-token and per-hour prices are fixed in

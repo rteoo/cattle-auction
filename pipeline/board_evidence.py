@@ -6,13 +6,21 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 
-from models.lot import Lot, price_to_cents
+from models.lot import Lot, normalize_lot_number, price_to_cents
 from pipeline.aggregator import Window
 from pipeline.settlement import _seconds, _source_lines
 
 _MONEY = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?")
 _PER_HEAD_HEADERS = {"VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA"}
-_BOARD_DESCRIPTION = re.compile(r"^(\d+)\s*([A-Za-zÀ-ÿ ]+?)(?:\s+P\.?)?\s*[-–]\s*\d+\s*M\b", re.I)
+_ANIMAL = r"bezerr[a0o]s?|garr[0o]tes?|n[0o]vilh[a0o]s?|vacas?|b[0o]is?|t[0o]ur[0o]s?"
+# OCR may join the board's abbreviated qualifier to the category. It stays
+# ambiguous (for example, P. can mean prenhe or parida), but the count is visible.
+_DETAIL_SUFFIX = r"(?:\s*P\.)?(?![^\W\d_])"
+_BOARD_DESCRIPTION = re.compile(rf"^(\d{{1,4}})\s*({_ANIMAL}){_DETAIL_SUFFIX}", re.I)
+_INLINE_DESCRIPTION = re.compile(
+    rf"^l[0o]te\s*[:#]?\s*(\S+?(?: [a-z])?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}){_DETAIL_SUFFIX}.*)$",
+    re.I,
+)
 _CATEGORIES = {
     "bezerras": "bezerra", "bezerros": "bezerro", "garrotes": "garrote", "novilhas": "novilha",
     "novilhos": "novilho", "vacas": "vaca", "bois": "boi", "touros": "touro",
@@ -61,7 +69,8 @@ def filter_unmarked_lot_ids(lots: dict[str, Lot], windows: list[Window]) -> dict
                 unmarked_ids[when].update(_ID_TOKEN.findall(text))
 
     kept = {}
-    for label, lot in lots.items():
+    for key, lot in lots.items():
+        label = lot.lot_number
         start = _seconds(lot.timestamp_start)
         # Nearby spoken numbers can identify audio-only lots even when ASR spells them out.
         spoken = (label.isdecimal() and start is not None and
@@ -69,7 +78,7 @@ def filter_unmarked_lot_ids(lots: dict[str, Lot], windows: list[Window]) -> dict
         if (start is not None and label in unmarked_ids.get(start, ())
                 and label not in board_ids and label not in audio_ids and not spoken):
             continue
-        kept[label] = lot
+        kept[key] = lot
     return kept
 
 
@@ -80,48 +89,171 @@ class Board:
     price: int | None
     quantity: int | None
     category: str | None
+    live: bool
+    sold_stamp: bool
 
 
-def _is_per_head_header(token: str) -> bool:
+def _letters(token: str) -> str:
     plain = unicodedata.normalize("NFKD", token.upper())
-    return "".join(char for char in plain if char.isalpha()) in _PER_HEAD_HEADERS
+    return "".join(char for char in plain if char.isalpha())
 
 
-def _board(time: int, text: str, labels) -> Board | None:
+def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | None:
     tokens = [token.strip() for token in text.split("|")]
-    header = next((i for i, token in enumerate(tokens) if token.upper() == "LOTE"), None)
-    if header is None:
-        return None
-    fields = tokens[header + 1:]
-    per_head = next((i for i, token in enumerate(fields) if _is_per_head_header(token)), None)
-    if per_head is None:
-        return None
-    fields = fields[per_head + 1:]
-    ids = set(fields) & labels
-    if len(ids) != 1:
-        return None
-    label = ids.pop()
-
+    headings = {_letters(token) for token in tokens}
+    per_head = bool(headings & _PER_HEAD_HEADERS)
     amounts = set()
-    for i, token in enumerate(fields):
+    currency_positions = set()
+    for i, token in enumerate(tokens):
         amount = token[2:].strip() if token.startswith("R$") else ""
-        if token == "R$" and i + 1 < len(fields):
-            amount = fields[i + 1]
-        if amount != label and _MONEY.fullmatch(amount):
+        if token == "R$" and i + 1 < len(tokens):
+            amount = tokens[i + 1]
+            if _MONEY.fullmatch(amount):
+                currency_positions.add(i + 1)
+        if _MONEY.fullmatch(amount):
             value = price_to_cents(amount)
             if value:
                 amounts.add(value)
-    # OCR can report the amount before the currency symbol when fields are ordered by y-position.
-    if not amounts and any(token == "R$" for token in fields):
-        amounts = {price_to_cents(token) for token in fields
-                   if token != label and "." in token and _MONEY.fullmatch(token)}
-    price = next(iter(amounts)) if len(amounts) == 1 else None
 
-    details = next((m for token in fields if (m := _BOARD_DESCRIPTION.match(token))), None)
+    inline = [match.groups() for token in tokens if (match := _INLINE_DESCRIPTION.fullmatch(token))]
+    inline = [(label, desc) for label, desc in inline if discover or label in labels]
+    if len(inline) == 1:
+        label, desc = inline[0]
+        try:
+            normalize_lot_number(label)
+        except ValueError:
+            return None
+        details = _BOARD_DESCRIPTION.match(desc)
+    else:
+        header = next((i for i, token in enumerate(tokens) if token.upper().rstrip(":") == "LOTE"), None)
+        if header is None:
+            return None
+        fields = tokens[header + 1:]
+        ids = {token for i, token in enumerate(tokens) if i > header and i not in currency_positions
+               and token in labels}
+        if len(ids) != 1:
+            return None
+        label = ids.pop()
+        details = next((m for token in fields if (m := _BOARD_DESCRIPTION.match(token))), None)
+
+    # Some OCR layouts put the amount before the isolated currency symbol.
+    if not amounts and "R$" in tokens:
+        amounts = {price_to_cents(token) for token in tokens
+                   if token != label and "." in token and _MONEY.fullmatch(token)}
+    price = next(iter(amounts)) if per_head and len(amounts) == 1 else None
     quantity = int(details[1]) if details else None
-    word = details[2].strip().casefold() if details else None
+    # The zero/O correction belongs to the controlled vocabulary, never the printed label.
+    word = details[2].casefold().replace("0", "o") if details else None
     category = _CATEGORIES.get(word, word)
-    return Board(time, label, price, quantity, category)
+    live = per_head or any(heading.startswith(("VALORKG", "VALORPORQUILO")) for heading in headings)
+    return Board(time, label, price, quantity, category, live, "VENDIDO" in {token.upper() for token in tokens})
+
+
+def offering_key(lot: Lot) -> str:
+    return lot.lot_number if lot.offering_index == 1 else f"{lot.lot_number}#{lot.offering_index}"
+
+
+def collect_boards(windows: list[Window], labels: set[str], *, discover: bool = False) -> dict[str, list[Board]]:
+    boards = defaultdict(list)
+    for timestamp, entries in _source_lines(windows).items():
+        when = _seconds(timestamp)
+        for medium, text in entries:
+            if (medium == "TELA" and when is not None
+                    and (board := _board(when, text, labels, discover=discover))):
+                boards[board.label].append(board)
+    return dict(boards)
+
+
+def group_offerings(observations: list[Lot], boards: dict[str, list[Board]]) -> tuple[dict[str, list[Lot]], dict[str, list[Board]]]:
+    """Use timestamped, repeated live descriptions to distinguish reused labels."""
+    by_label = defaultdict(list)
+    for lot in observations:
+        by_label[lot.lot_number].append(lot)
+    for label, frames in boards.items():
+        if label in by_label:
+            continue
+        details = {(frame.category, frame.quantity) for frame in frames if frame.category and frame.quantity}
+        if len(details) == 1 and len({frame.time for frame in frames}) >= 2:
+            category, quantity = details.pop()
+            by_label[label].append(Lot(lot_number=label, category=category, num_animals=quantity,
+                                       timestamp_start=_time_label(frames[0].time)))
+    grouped, assigned_boards = {}, {}
+    for label, lots in by_label.items():
+        appearances = boards.get(label, [])
+        categories = defaultdict(list)
+        for board in appearances:
+            if board.live and board.category and board.quantity:
+                categories[board.category].append(board)
+        stable = [frames for frames in categories.values() if len({board.time for board in frames}) >= 2]
+        stable.sort(key=lambda frames: frames[0].time)
+        # Require different groups of cattle, rather than treating every correction
+        # to a displayed quantity or every catalogue reappearance as a new offering.
+        if not any(a[0].quantity != b[0].quantity
+                   for i, a in enumerate(stable) for b in stable[i + 1:]):
+            grouped[label], assigned_boards[label] = lots, appearances
+            continue
+
+        offering_groups = []
+        for index, frames in enumerate(stable, 1):
+            first = frames[0]
+            seed = Lot(lot_number=label, offering_index=index, category=first.category,
+                       timestamp_start=_time_label(first.time))
+            key = offering_key(seed)
+            grouped[key] = [seed]
+            assigned_boards[key] = [board for board in appearances if board.category == first.category]
+            offering_groups.append((key, index, frames))
+        for lot in lots:
+            anchor = _seconds(lot.timestamp_start)
+            if anchor is None:
+                anchor = _seconds(lot.sale_timestamp)
+            candidates = [group for group in offering_groups if group[2][0].category == lot.category]
+            if not candidates:
+                candidates = offering_groups
+            if anchor is None:
+                if len(candidates) != 1:
+                    continue
+                key, index, _ = candidates[0]
+            else:
+                ranked = sorted((min(abs(board.time - anchor) for board in frames), key, index)
+                                for key, index, frames in candidates)
+                distance, key, index = ranked[0]
+                if distance > 120 or (len(ranked) > 1 and ranked[1][0] == distance):
+                    continue
+            grouped[key].append(lot.model_copy(update={"offering_index": index}))
+    return grouped, assigned_boards
+
+
+def _time_label(seconds: int) -> str:
+    hours, remaining = divmod(seconds, 3600)
+    minutes, secs = divmod(remaining, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def apply_stamped_sales(lots: dict[str, Lot], boards: dict[str, list[Board]]) -> set[str]:
+    """Bind a readable VENDIDO stamp to the exact priced board in its own frame."""
+    confirmed = set()
+    for key, lot in lots.items():
+        frames = boards.get(key, ())
+        priced = [board for board in frames if board.sold_stamp and board.price and board.quantity]
+        quotes = {(board.price, board.quantity) for board in priced}
+        counts = {board.quantity for board in frames if board.live and board.quantity}
+        changes = {}
+        stable_count = len(counts) == 1 and len({board.time for board in frames if board.live and board.quantity}) >= 2
+        if len(counts) > 1 or (counts and (lot.num_animals is None or stable_count)):
+            changes["num_animals"] = next(iter(counts)) if len(counts) == 1 else None
+            changes["total_price"] = None
+        if len(quotes) == 1:
+            sale = priced[0]
+            timestamp = _time_label(sale.time)
+            changes.update(sold=True, bid_received=True, sale_timestamp=timestamp, price_timestamp=timestamp,
+                           price_basis="per_head", price_needs_review=False, raw_price=None,
+                           unit_price=sale.price / 100, total_price=None, num_animals=sale.quantity)
+            confirmed.add(key)
+        elif len(quotes) > 1:
+            changes.update(unit_price=None, total_price=None, price_needs_review=True)
+        if changes:
+            lots[key] = lot.model_copy(update=changes)
+    return confirmed
 
 
 def _explicit_recap(label: str, timestamp: str, sources: dict) -> bool:
@@ -131,49 +263,47 @@ def _explicit_recap(label: str, timestamp: str, sources: dict) -> bool:
                for kind, text in sources.get(timestamp, ()))
 
 
-def finalize_board_evidence(lots: dict[str, Lot], windows: list[Window]) -> dict[str, Lot]:
+def finalize_board_evidence(
+    lots: dict[str, Lot], windows: list[Window], *, boards: dict[str, list[Board]] | None = None,
+    stamped_sales: set[str] | None = None,
+) -> dict[str, Lot]:
     """Disambiguate orphan recaps and flag conflicts against a matching close board."""
     sources = _source_lines(windows)
-    boards = defaultdict(list)
-    screen_times = []
-    for timestamp, entries in sources.items():
-        when = _seconds(timestamp)
-        if when is None:
-            continue
-        for medium, text in entries:
-            if medium != "TELA":
-                continue
-            screen_times.append(when)
-            if board := _board(when, text, lots.keys()):
-                boards[board.label].append(board)
+    if boards is None:
+        boards = collect_boards(windows, {lot.lot_number for lot in lots.values()})
     # One typical capture gap accounts for the lag between narration and the board.
-    timestamps = sorted(set(screen_times))
+    timestamps = [_seconds(timestamp) for timestamp, lines in sources.items()
+                  if any(medium == "TELA" for medium, _ in lines)]
     gaps = [b - a for a, b in zip(timestamps, timestamps[1:])]
     tolerance = min(60, statistics.median(gaps)) if gaps else 0
 
     revised = dict(lots)
-    for label, lot in lots.items():
-        if label in boards or lot.timestamp_start or any((lot.category, lot.num_animals, lot.breed)):
+    for key, lot in lots.items():
+        label = lot.lot_number
+        if boards.get(key) or lot.timestamp_start or any((lot.category, lot.num_animals, lot.breed)):
             continue
         if lot.sold is None and not lot.sale_timestamp:
-            revised.pop(label)
+            revised.pop(key)
         elif (label.isdecimal() and lot.sold is True and lot.sale_timestamp
               and _explicit_recap(label, lot.sale_timestamp, sources)):
-            candidates = [key for key in boards if key.isdecimal() and int(key) == int(label)]
+            candidates = [other for other, frames in boards.items()
+                          if frames and frames[0].label.isdecimal() and int(frames[0].label) == int(label)]
             if len(candidates) != 1:
                 continue
-            target = revised[candidates[0]]
+            target_key = candidates[0]
+            target = revised[target_key]
             recap_time = _seconds(lot.sale_timestamp)
             prior_time = _seconds(target.sale_timestamp)
-            if recap_time is None or (prior_time is not None and recap_time <= prior_time):
+            if (recap_time is None or (prior_time is not None and recap_time <= prior_time)
+                    or target_key in (stamped_sales or ())):
                 continue
             fields = {"sold", "sale_timestamp", "unit_price", "price_basis", "price_timestamp",
-                      "raw_price", "price_needs_review"}
+                      "raw_price", "price_needs_review", "bid_received"}
             changes = lot.model_dump(include=fields)
             changes["total_price"] = (price_to_cents(lot.unit_price) * target.num_animals / 100
                                       if lot.unit_price and target.num_animals else None)
-            revised[target.lot_number] = target.model_copy(update=changes)
-            revised.pop(label)
+            revised[target_key] = target.model_copy(update=changes)
+            revised.pop(key)
 
     for label, observations in boards.items():
         if label not in revised:
@@ -189,7 +319,7 @@ def finalize_board_evidence(lots: dict[str, Lot], windows: list[Window]) -> dict
                     changes["sex"] = "fêmea" if category in _FEMALE else "macho"
 
         close = _seconds(lot.sale_timestamp)
-        if lot.sold is True and lot.unit_price and close is not None:
+        if lot.sold is True and lot.unit_price and close is not None and label not in (stamped_sales or ()):
             local_prices = {board.price for board in observations
                             if board.price and abs(board.time - close) <= tolerance}
             if local_prices and price_to_cents(lot.unit_price) not in local_prices:

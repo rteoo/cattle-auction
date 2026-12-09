@@ -96,26 +96,25 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
 @click.option(
     "--screenshot-interval",
     type=click.IntRange(min=1),
-    default=30,
+    default=screenshotter.EVIDENCE_INTERVAL,
     show_default=True,
     help="Seconds between screenshots.",
 )
 @click.option(
     "--frame-sampling",
-    type=click.Choice(["interval", "scene"]),
-    default="interval",
+    type=click.Choice(["evidence", "interval", "scene"]),
+    default="evidence",
     show_default=True,
     help=(
-        "How to pick screenshots. 'interval' samples every --screenshot-interval "
-        "seconds. 'scene' samples where the lot board actually changes, unioned "
-        "with a coarse safety grid — usually fewer frames and closer to lot "
-        "boundaries, but not yet calibrated on real auction footage."
+        "'evidence' combines a regular grid and candidates for brief sale stamps. "
+        "'interval' uses only the grid. 'scene' adds scene changes to a safety grid "
+        "and uses --ocr-region to focus on board changes when supplied."
     ),
 )
 @click.option(
     "--safety-interval",
     type=click.IntRange(min=1),
-    default=60,
+    default=screenshotter.EVIDENCE_INTERVAL,
     show_default=True,
     help="Seconds between safety-grid frames added on top of detected scene changes.",
 )
@@ -346,9 +345,12 @@ def _run_single_url(
     # ── Stage 4: Screenshots ─────────────────────────────────────────────
     if frame_sampling == "scene":
         _stage("4/7", f"Extract screenshots (scene changes + {safety_interval}s grid)")
+    elif frame_sampling == "evidence":
+        _stage("4/7", f"Extract screenshots ({screenshot_interval}s grid + sale-overlay candidates)")
     else:
         _stage("4/7", f"Extract screenshots (every {screenshot_interval}s)")
     t0 = time.time()
+    scene_options = {"scene_region": ocr_region} if frame_sampling == "scene" and ocr_region else {}
     shots = screenshotter.extract_screenshots(
         video_path,
         output_dir=run_dir,
@@ -356,6 +358,7 @@ def _run_single_url(
         interval=screenshot_interval,
         sampling=frame_sampling,
         safety_interval=safety_interval,
+        **scene_options,
     )
     _done(t0)
 
@@ -363,6 +366,8 @@ def _run_single_url(
     _stage("5/7", "Run OCR on screenshots")
     t0 = time.time()
     ocr_options = {"region": ocr_region} if ocr_region else {}
+    if frame_sampling == "evidence":
+        ocr_options["sale_overlay"] = True
     ocr_results = ocr.run_ocr(shots, output_path=run_dir / f"ocr_results_{video_id}.json", **ocr_options)
     _done(t0)
 
@@ -562,6 +567,8 @@ def _batch_success_item(index: int, result: AuctionResult, output_root: Path) ->
         "lots_with_unknown_headcount": summary.get("lots_with_unknown_headcount", 0),
         "sold": summary.get("sold", 0),
         "not_sold": summary.get("not_sold", 0),
+        "no_bid_lots": summary.get("no_bid_lots", 0),
+        "sold_without_price": summary.get("sold_without_price", 0),
         "unknown_sale_status": summary.get("unknown_sale_status", 0),
         "priced_lots": summary.get("priced_lots", 0),
         "priced_animals": summary.get("priced_animals", 0),
@@ -651,6 +658,8 @@ def _build_batch_report(batch_name: str, items: list[dict]) -> dict:
             "lots_with_unknown_headcount": sum(item.get("lots_with_unknown_headcount", 0) for item in successes),
             "sold": sum(item.get("sold", 0) for item in successes),
             "not_sold": sum(item.get("not_sold", 0) for item in successes),
+            "no_bid_lots": sum(item.get("no_bid_lots", 0) for item in successes),
+            "sold_without_price": sum(item.get("sold_without_price", 0) for item in successes),
             "unknown_sale_status": sum(item.get("unknown_sale_status", 0) for item in successes),
             "priced_lots": sum(item.get("priced_lots", 0) for item in successes),
             "priced_animals": sum(item.get("priced_animals", 0) for item in successes),
@@ -699,6 +708,8 @@ def _format_batch_markdown(report: dict) -> str:
         f"- Lots with unknown headcount: {totals.get('lots_with_unknown_headcount', 0)}",
         f"- Sold: {totals['sold']}",
         f"- Not sold: {totals['not_sold']}",
+        f"- Confirmed no bids: {totals.get('no_bid_lots', 0)}",
+        f"- Sold without a confirmed price: {totals.get('sold_without_price', 0)}",
         f"- Unknown sale status: {totals.get('unknown_sale_status', 0)}",
         f"- Confirmed price coverage: {totals.get('priced_lots', 0)} sold lots / {totals.get('priced_animals', 0)} animals",
         "",
@@ -827,6 +838,7 @@ def _print_batch_summary(report: dict, report_path: Path) -> None:
         f"  |  Animais: {totals['animals']}"
         f"  |  Vendidos: {totals['sold']}"
         f"  |  Não vendidos: {totals['not_sold']}"
+        f"  |  Encerrados sem lance: {totals.get('no_bid_lots', 0)}"
     )
     console.print(f"  Report: [cyan]{report_path}[/cyan]\n")
 
@@ -965,6 +977,11 @@ def _calculate_summary(lots: list) -> dict:
         "category_prices": category_prices,
         "sold": sold,
         "not_sold": not_sold,
+        "no_bid_lots": sum(lot.sold is False and lot.bid_received is False for lot in lots),
+        "sold_without_price": sum(
+            lot.sold is True and (lot.price_needs_review or max(lot.unit_price or 0, lot.total_price or 0) <= 0)
+            for lot in lots
+        ),
         "unknown_sale_status": total_lots - sold - not_sold,
         "priced_lots": len(priced_lots),
         "priced_animals": priced_animals,
@@ -995,6 +1012,10 @@ def _print_summary(summary: dict) -> None:
         f"  |  Vendidos: {summary.get('sold', 0)}"
         f"  |  Não vendidos: {summary.get('not_sold', 0)}"
         f"  |  Indefinidos: {summary.get('unknown_sale_status', 0)}"
+    )
+    console.print(
+        f"  Encerrados sem lance: {summary.get('no_bid_lots', 0)}"
+        f"  |  Vendidos sem preço confirmado: {summary.get('sold_without_price', 0)}"
     )
 
     # Animais line
@@ -1086,18 +1107,22 @@ def _print_table(lots) -> None:
     table.add_column("Qtd", justify="right")
     table.add_column("Idade")
     table.add_column("Raça")
-    table.add_column("Preço/cab (R$)", justify="right")
+    table.add_column("Preço de venda (R$)", justify="right")
     table.add_column("Vendido")
+    table.add_column("Teve lance")
     table.add_column("Timestamp")
 
     sorted_lots = sorted(lots, key=lambda l: l.timestamp_start or "99:99:99")
     for lot in sorted_lots:
         age = f"{lot.age_months}m" if lot.age_months else "-"
-        price = f"{lot.unit_price:,.2f}" if lot.unit_price else "-"
-        if lot.price_needs_review:
-            price += " (em revisão)" if lot.unit_price else " (valor incerto)"
-        elif lot.unit_price and lot.sold is not True:
-            price += " (lance)"
+        price = "-"
+        if lot.sold is True:
+            if lot.price_needs_review:
+                price = "incerto"
+            elif lot.unit_price:
+                price = f"{lot.unit_price:,.2f} / cab"
+            elif lot.total_price and lot.price_basis == "lot_total":
+                price = f"{lot.total_price:,.2f} / lote"
         if lot.sold is True:
             sold = "[green]✓[/green]"
         elif lot.sold is False:
@@ -1105,7 +1130,7 @@ def _print_table(lots) -> None:
         else:
             sold = "-"
         table.add_row(
-            str(lot.lot_number),
+            lot.lot_number if lot.offering_index == 1 else f"{lot.lot_number} ({lot.offering_index})",
             lot.sex or "-",
             lot.category or "-",
             str(lot.num_animals) if lot.num_animals is not None else "-",
@@ -1113,6 +1138,7 @@ def _print_table(lots) -> None:
             lot.breed or "-",
             price,
             sold,
+            {True: "Sim", False: "Não", None: "-"}[lot.bid_received],
             lot.timestamp_start or "-",
         )
 

@@ -91,6 +91,7 @@ def lot_number_sort_key(label: str) -> tuple:
 
 class Lot(BaseModel):
     lot_number: str
+    offering_index: int = Field(default=1, gt=0)
     sex: str | None = None  # macho, fêmea, misto
     category: str | None = None
     raw_category: str | None = None  # wording copied from an auction evidence line
@@ -100,6 +101,7 @@ class Lot(BaseModel):
     unit_price: float | None = None
     total_price: float | None = None
     sold: bool | None = None  # True = arrematado, False = não vendido/retirado, None = indefinido
+    bid_received: bool | None = None  # False requires explicit closing evidence of no bids.
     timestamp_start: str | None = None  # HH:MM:SS
     notes: str | None = None
     sale_timestamp: str | None = None  # time of the explicit sale or no-sale decision

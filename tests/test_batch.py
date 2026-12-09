@@ -351,7 +351,7 @@ def test_frame_sampling_flag_reaches_the_pipeline(monkeypatch, tmp_path):
     assert captured["safety_interval"] == 45
 
 
-def test_frame_sampling_defaults_to_interval(monkeypatch, tmp_path):
+def test_frame_sampling_defaults_to_evidence(monkeypatch, tmp_path):
     captured = {}
 
     def fake_run_single_url(url, **kwargs):
@@ -370,5 +370,6 @@ def test_frame_sampling_defaults_to_interval(monkeypatch, tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    assert captured["frame_sampling"] == "interval"
-    assert captured["safety_interval"] == 60
+    assert captured["frame_sampling"] == "evidence"
+    assert captured["screenshot_interval"] == 5
+    assert captured["safety_interval"] == 5
