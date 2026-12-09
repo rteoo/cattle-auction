@@ -280,3 +280,121 @@ def test_same_label_quantity_revision_stays_one_offering_and_uses_stamped_count(
     lot, = extract_lots([Window(0, 600, "test", evidence)], Client(), prompt, tmp_path / "lots.json",
                         settlement_prompt_path=review)
     assert (lot.offering_index, lot.num_animals, lot.unit_price, lot.total_price) == (1, 9, 3510, 31590)
+
+
+def test_settlement_recovers_live_board_closes_and_an_exact_late_recap(tmp_path):
+    class Client:
+        def complete(self, system, user):
+            if system != "extract":
+                if '"lot_number": "312"' in user:
+                    return json.dumps({"outcomes": [{
+                        "lot_number": "312", "sold": True, "sale_timestamp": "00:03:06", "sale_quote": "Vendi",
+                    }]})
+                return '{"outcomes": []}'
+            if user.startswith("Segmento [first]"):
+                return ('[{"lot_number":"40","timestamp_start":"00:02:30"},'
+                        '{"lot_number":"312","timestamp_start":"00:03:00"}]')
+            if user.startswith("Segmento [live]"):
+                return '[{"lot_number":"23","timestamp_start":"03:00:00"},{"lot_number":"40"}]'
+            return '[{"lot_number":"47","timestamp_start":"04:49:45"}]'
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    windows = [
+        Window(0, 600, "first", "\n".join([
+            "[00:02:30] TELA: LOTE40-6BEZERRANEL0RADA10M-155KG",
+            "[00:03:00] TELA: VALORKG:13,80 | VALOR@:414,08 | LOTE312-3N0VILHASNEL0RE284KG | 3920,00",
+            "[00:03:05] TELA: VALORKG:13,80 | VALOR@:414,08 | LOTE312-3N0VILHASNEL0RE284KG | 3920,00",
+            "[00:03:06] ÁUDIO: Vendi.",
+        ])),
+        Window(10800, 11400, "live", "\n".join([
+            "[03:03:30] TELA: VALORKG:19,32 | VALOR@:579,55 | L0TE23-17BEZERR0NEL0RE12M-220KG | 4250,00",
+            "[03:03:35] TELA: VALORKG:19,32 | VALOR@:579,55 | L0TE23-17BEZERR0NEL0RE12M-220KG | 4250,00",
+            "[03:04:08] ÁUDIO: Quem levou foi o comprador.",
+            "[03:04:16] ÁUDIO: Parabéns pela compra.",
+            "[03:04:17] ÁUDIO: 4,250.",
+            "[03:05:35] TELA: VALORKG:15,61 | VALOR@:468,39 | L0TE40-6BEZERRANEL0RADA10M-155KG | 2420,00",
+            "[03:05:40] TELA: VALORKG:15,61 | VALOR@:468,39 | L0TE40-6BEZERRANEL0RADA10M-155KG | 2420,00",
+            "[03:05:40] ÁUDIO: Uma, duas, foi vendida.",
+            "[03:05:45] TELA: VALORKG:15,81 | VALOR@:474,19 | L0TE40-6BEZERRANEL0RADA10M-155KG | 2450,00",
+            "[03:05:50] TELA: VALORKG:15,81 | VALOR@:474,19 | L0TE40-6BEZERRANEL0RADA10M-155KG | 2450,00",
+        ])),
+        Window(17280, 17880, "recap", "\n".join([
+            "[04:49:45] TELA: LOTE | 47 | VALOR POR ANIMAL | 03 BEZERRAS | R$ 2.200",
+            "[04:49:50] TELA: LOTE | 47 | VALOR POR ANIMAL | 03 BEZERRAS | R$ 2.200",
+            "[04:49:51] ÁUDIO: 312 não vendeu.",
+            "[04:49:53] ÁUDIO: Parabéns. Vai vender por dois mil e duzentos?",
+        ])),
+    ]
+    lots = {lot.lot_number: lot for lot in extract_lots(windows, Client(), prompt, tmp_path / "lots.json",
+                                                      settlement_prompt_path=review)}
+    assert (lots["23"].sold, lots["23"].unit_price) == (True, 4250)
+    assert (lots["40"].sold, lots["40"].unit_price, lots["40"].total_price) == (True, 2450, 14700)
+    assert lots["40"].timestamp_start == "03:05:35"
+    assert (lots["312"].sold, lots["312"].bid_received, lots["312"].unit_price) == (False, None, None)
+    assert lots["47"].sold is None and lots["47"].unit_price is None
+
+
+@pytest.mark.parametrize("text", [
+    "Foi vendido?", "Se foi vendido, avise.", "Não sei se foi vendido.", "Vai ser vendido.",
+    "Parabéns pela compra.",
+])
+def test_unscoped_question_prediction_or_praise_cannot_validate_sale(text):
+    sources = {"00:01:52": [("ÁUDIO", text)]}
+    answer = {"sold": True, "sale_timestamp": "00:01:52", "sale_quote": text}
+    assert _review_update(Lot(lot_number="42"), answer, sources, (0, 5000)) is None
+
+
+@pytest.mark.parametrize("has_final_call", [False, True])
+def test_continued_bidding_invalidates_an_earlier_sale_claim(tmp_path, has_final_call):
+    class Client:
+        def complete(self, system, user):
+            if system == "extract":
+                return '[{"lot_number":"206","timestamp_start":"00:01:00","sold":true}]'
+            return json.dumps({"outcomes": [{
+                "lot_number": "206", "sold": True, "sale_timestamp": "00:01:04", "sale_quote": "vendi",
+            }]})
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    evidence = [
+        "[00:01:00] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 3.950",
+        "[00:01:04] ÁUDIO: Uma, duas, vendi.",
+        "[00:01:05] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 3.950",
+        "[00:01:10] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 3.950",
+        "[00:01:20] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 4.100",
+        "[00:01:25] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 4.100",
+        "[00:01:30] TELA: LOTE | 206 | VALOR POR ANIMAL | 4 BEZERROS | R$ 4.100",
+    ]
+    if has_final_call:
+        evidence.append("[00:01:27] ÁUDIO: Foi vendido.")
+    (lot,) = extract_lots([Window(0, 600, "live", "\n".join(evidence))], Client(), prompt, tmp_path / "lots.json",
+                          settlement_prompt_path=review)
+    expected = (True, 4100, "00:01:27") if has_final_call else (None, None, None)
+    assert (lot.sold, lot.unit_price, lot.sale_timestamp) == expected
+
+
+@pytest.mark.parametrize("congratulations", ["4,900, parabéns.", "4 e 900, parabéns.", "Parabéns.", "3.900, parabéns."])
+def test_congratulations_require_the_same_confirmed_board_amount(congratulations):
+    lot = Lot(lot_number="60")
+    sources = {"00:02:03": [("ÁUDIO", congratulations)]}
+    answer = {"sold": True, "sale_timestamp": "00:02:03", "sale_quote": congratulations}
+    prices = {120: 490000, 125: 490000}
+    accepted = _review_update(lot, answer, sources, (0, 5000), board_linked=True, board_prices=prices)
+    if congratulations.startswith(("4,900", "4 e 900")):
+        assert accepted is not None and accepted.sold is True
+    else:
+        assert accepted is None
+    assert _review_update(lot, answer, sources, (0, 5000), board_prices=prices) is None
+
+
+def test_refusing_to_sell_needs_a_following_lot_transition():
+    lot = Lot(lot_number="135", unit_price=2800)
+    answer = {"sold": False, "sale_timestamp": "02:54:47", "sale_quote": "Não vou vender."}
+    sources = {"02:54:47": [("ÁUDIO", "Não vou vender.")]}
+    assert _review_update(lot, answer, sources, (0, 5000), board_linked=True) is None
+    sources["02:54:51"] = [("ÁUDIO", "Seguinte.")]
+    sold = _review_update(lot, answer, sources, (0, 5000), board_linked=True)
+    assert sold is not None and sold.sold is False and sold.bid_received is None and sold.unit_price is None

@@ -161,13 +161,10 @@ def extract_lots(
     )
     settlement_prompt = (settlement_prompt_path.read_text(encoding="utf-8")
                          if settlement_prompt_path is not None else None)
-    provenance = _stage_provenance(
-        "lots",
-        client,
-        system_prompt,
-        windows,
-        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 8},
-    )
+    options = {"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 8}
+    if settlement_prompt is not None:
+        options["settlement_evidence"] = 2
+    provenance = _stage_provenance("lots", client, system_prompt, windows, extra=options)
     cached = _load_cached_checkpoint(output_path, provenance, _load, "Lots", allow_legacy=False)
     try:
         cached_quality = _load_metadata_checkpoint(quality_path) if cached is not None else None
@@ -409,7 +406,8 @@ def extract_lots(
         live_frames = {time: key for time, key in frame_owners.items() if key is not None}
         updates = reconcile_settlements(lots_by_number, windows, client, settlement_prompt,
                                         bounds, settlement_path, provenance, disputed,
-                                        confirmed=stamped_sales, live_frames=live_frames)
+                                        confirmed=stamped_sales, live_frames=live_frames,
+                                        boards=boards_by_offering)
         lots_by_number.update(updates)
         confirmed_lot_numbers.update(updates)
         for label in disputed - updates.keys():

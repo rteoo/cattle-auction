@@ -1,6 +1,6 @@
 from models.lot import Lot
 from pipeline.aggregator import Window
-from pipeline.board_evidence import collect_boards, filter_unmarked_lot_ids, finalize_board_evidence
+from pipeline.board_evidence import collect_boards, filter_unmarked_lot_ids, finalize_board_evidence, group_offerings
 
 
 def test_board_cross_check_flags_conflicting_amount_only_on_same_lot():
@@ -93,3 +93,34 @@ def test_joined_category_abbreviation_keeps_count_and_price():
     )
     board, = collect_boards([window], {"17"})["17"]
     assert (board.quantity, board.category, board.price, board.sold_stamp) == (5, "vaca", 590000, True)
+
+
+def test_joined_live_board_validates_head_price_against_weight_and_both_rates():
+    window = Window(10980, 11040, "review", "\n".join([
+        "[03:03:20] TELA: VALORKG: | 19,32 | VALOR@: | 579,55 | L0TE023-17BEZERR0NEL0RE12M-220KG | 4250,00",
+        "[03:03:25] TELA: VALORKG:19,32 | VALOR@:579,55 | L0TE023-17BEZERR0NEL0RE12M-220KG | 4220,00",
+        "[03:03:30] TELA: VALORKG:19,32 | L0TE023-17BEZERR0NEL0RE12M-220KG | 4250,00",
+    ]))
+    boards = collect_boards([window], set(), discover=True)
+    assert set(boards) == {"023"}
+    assert [(b.quantity, b.category, b.live, b.price, b.sold_stamp) for b in boards["023"]] == [
+        (17, "bezerro", True, 425000, False),
+        (17, "bezerro", True, None, False),
+        (17, "bezerro", True, None, False),
+    ]
+
+
+def test_two_distinct_live_groups_can_seed_a_reused_label_without_a_model_candidate():
+    window = Window(0, 600, "test", "\n".join([
+        "[00:01:00] TELA: VALORKG:12,28 | VALOR@:368,42 | LOTE60-8N0VILHANEL0RE24M-399KG | 4900,00",
+        "[00:01:05] TELA: VALORKG:12,28 | VALOR@:368,42 | LOTE60-8N0VILHANEL0RE24M-399KG | 4900,00",
+        "[00:04:00] TELA: VALORKG:12,54 | VALOR@:376,15 | LOTE60-1B0ICRUZAMENT036M-654KG | 8200,00",
+        "[00:04:05] TELA: VALORKG:12,54 | VALOR@:376,15 | LOTE60-1B0ICRUZAMENT036M-654KG | 8200,00",
+    ]))
+    observations, frames = group_offerings([], collect_boards([window], set(), discover=True))
+    assert [(key, lots[0].offering_index, lots[0].num_animals) for key, lots in observations.items()] == [
+        ("60", 1, 8), ("60#2", 2, 1),
+    ]
+    assert {key: {b.price for b in boards} for key, boards in frames.items()} == {
+        "60": {490000}, "60#2": {820000},
+    }
