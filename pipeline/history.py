@@ -5,12 +5,13 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from models.cattle_classification import classify_cattle, finished_market_category
 from models.lot import AuctionResult, price_to_cents
 
 _APPLICATION_ID = int.from_bytes(b"CAUC", "big")
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
-_SCHEMA = (
+_SCHEMA_V1 = (
     """
     CREATE TABLE auctions (
         video_id TEXT PRIMARY KEY NOT NULL,
@@ -65,28 +66,45 @@ class HistoryError(RuntimeError):
     """The requested history database could not be initialized or written."""
 
 
+def _upgrade_v1_to_v2(db: sqlite3.Connection) -> None:
+    for column in ("raw_category", "standard_category", "market_category"):
+        db.execute(f"ALTER TABLE lots ADD COLUMN {column} TEXT")
+
+    # V1 stored only the normalized category. Leave the missing source wording NULL.
+    db.create_function("classify_cattle", 2, classify_cattle, deterministic=True)
+    db.create_function("finished_market_category", 1, finished_market_category, deterministic=True)
+    db.execute("UPDATE lots SET standard_category = classify_cattle(category, sex) WHERE category IS NOT NULL")
+    db.execute(
+        "UPDATE lots SET market_category = finished_market_category(standard_category) "
+        "WHERE standard_category IS NOT NULL"
+    )
+    db.execute("PRAGMA user_version = 2")
+
+
 def initialize(path: Path) -> None:
-    """Create the schema before the pipeline spends time or API credits."""
+    """Create or upgrade the schema before the pipeline spends time or API credits."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path, timeout=10)) as db, db:
-            # Check the file and create the schema under the same write lock.
+            # Check ownership and apply the schema changes under the same write lock.
             db.execute("BEGIN IMMEDIATE")
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if (application_id, version) == (_APPLICATION_ID, _SCHEMA_VERSION):
-                return
             if application_id == _APPLICATION_ID:
-                raise HistoryError(f"Unsupported auction history schema version {version} in {path}.")
+                if version == 1:
+                    _upgrade_v1_to_v2(db)
+                elif version != _SCHEMA_VERSION:
+                    raise HistoryError(f"Unsupported auction history schema version {version} in {path}.")
+                return
             existing_schema = db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"
             ).fetchone()
             if application_id or version or existing_schema:
                 raise HistoryError(f"Use a dedicated auction history database. {path} already has another schema.")
-            for statement in _SCHEMA:
+            for statement in _SCHEMA_V1:
                 db.execute(statement)
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            _upgrade_v1_to_v2(db)
     except (OSError, sqlite3.Error) as exc:
         raise HistoryError(f"Could not open SQLite history at {path}: {exc}") from exc
 
@@ -132,15 +150,16 @@ def save(path: Path, result: AuctionResult) -> None:
                 INSERT INTO lots (
                     video_id, lot_number, sex, category, num_animals, age_months, breed,
                     unit_price_cents, total_price_cents, sold, timestamp_start, notes,
-                    sale_timestamp, raw_price, price_basis, price_needs_review, price_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sale_timestamp, raw_price, price_basis, price_needs_review, price_timestamp,
+                    raw_category, standard_category, market_category
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     (result.video_id, lot.lot_number, lot.sex, lot.category, lot.num_animals,
                      lot.age_months, lot.breed, price_to_cents(lot.unit_price),
                      price_to_cents(lot.total_price), lot.sold, lot.timestamp_start, lot.notes,
                      lot.sale_timestamp, lot.raw_price, lot.price_basis, lot.price_needs_review,
-                     lot.price_timestamp)
+                     lot.price_timestamp, lot.raw_category, lot.standard_category, lot.market_category)
                     for lot in result.lots
                 ),
             )

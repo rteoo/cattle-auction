@@ -2,7 +2,7 @@
 import pytest
 from pydantic import ValidationError
 
-from models.lot import Lot, price_to_cents
+from models.lot import AuctionResult, Lot, price_to_cents
 
 
 # ── coerce_price ────────────────────────────────────────────────────────────
@@ -94,6 +94,81 @@ class TestNormalizeCategory:
 
     def test_case_insensitive(self):
         assert self._lot("Garrotes").category == "garrote"
+
+
+class TestCattleClassification:
+    @pytest.mark.parametrize(
+        ("category", "sex", "standard", "market"),
+        [
+            ("bezerros", "macho", "bezerro", None),
+            ("bezerros de ano", "macho", "bezerro de ano", None),
+            ("bezerra de ano", "fêmea", "bezerra de ano", None),
+            ("desmama", "macho", "bezerro de desmama", None),
+            ("desmama", "fêmea", "bezerra de desmama", None),
+            ("desmama", None, None, None),
+            ("bezerras desmamadas", "femeas", "bezerra de desmama", None),
+            ("garrote", None, "garrote", None),
+            ("novilho", "macho", "novilho", None),
+            ("novilhas", "fêmea", "novilha", None),
+            ("04 NOVILHAS - 17M - ANELORADAS", "fêmea", "novilha", None),
+            ("N0VILHAS", "fêmea", "novilha", None),
+            ("N0VILHA", "fêmea", "novilha", None),
+            ("2 N0VILHAS ANEL0RADAS 24M - 436 KG", "fêmea", "novilha", None),
+            ("N0VILHAS GIR0LANDA", "fêmea", "novilha", None),
+            ("4 BEZERRAS NEL0RADA 10M - 170 KG", "fêmea", "bezerra", None),
+            ("VACAS CRUZADAS", "fêmea", "vaca", None),
+            ("N0VILHA E BEZERRA", "fêmea", None, None),
+            ("novilhas - 17m - bezerras", "fêmea", None, None),
+            ("32MACHOSNELORE/ANELORADO25MESES360KG", "macho", None, None),
+            ("vaca parida", "fêmea", "vaca parida", None),
+            ("vacas com cria ao pé", "fêmea", "vaca parida", None),
+            ("vacas boiadeiras", "fêmea", "vaca magra", None),
+            ("vaca magra", "fêmea", "vaca magra", None),
+            ("touro", "macho", "touro", None),
+            ("boi magro", "macho", "boi magro", None),
+            ("boi", "macho", "boi", None),
+            ("vaca", "fêmea", "vaca", None),
+            ("bois gordos", "macho", "boi gordo", "boi gordo"),
+            ("vaca gorda", "fêmea", "vaca gorda", "vaca gorda"),
+            ("novilhas gordas", None, "novilha gorda", "novilha gorda"),
+            ("novilha gorda", "macho", None, None),
+            ("bezerros", "misto", None, None),
+            ("bezerros e bezerras", "misto", None, None),
+            ("tourinho", "macho", None, None),
+            ("macho", "macho", None, None),
+            (None, "fêmea", None, None),
+        ],
+    )
+    def test_requires_explicit_compatible_category(self, category, sex, standard, market):
+        lot = Lot(lot_number="01", category=category, sex=sex, age_months=30, unit_price=4200)
+
+        assert (lot.standard_category, lot.market_category) == (standard, market)
+
+    def test_legacy_result_keeps_description_and_derives_category_on_serialization(self):
+        result = AuctionResult.model_validate({
+            "video_url": "https://example.com/auction", "video_id": "auction", "total_lots": 1,
+            "lots": [{"lot_number": 1, "category": "vacas com cria ao pé", "sex": "fêmea", "age_months": 30}],
+        })
+        saved = result.model_dump()["lots"][0]
+
+        assert saved["lot_number"] == "1"
+        assert saved["category"] == "vacas com cria ao pé"
+        assert saved["age_months"] == 30
+        assert saved["standard_category"] == "vaca parida"
+        assert saved["market_category"] is None
+        assert Lot.model_validate(saved).model_dump() == saved
+
+    def test_derived_keys_are_read_only_and_recomputed_after_input_changes(self):
+        fields = Lot.model_json_schema()["properties"]
+        assert "standard_category" not in fields
+        assert "market_category" not in fields
+
+        data = Lot(lot_number="A10", category="boi gordo", sex="macho").model_dump()
+        data["category"] = "boi magro"
+        lot = Lot.model_validate(data)
+
+        assert lot.standard_category == "boi magro"
+        assert lot.market_category is None
 
 
 # ── sold field ───────────────────────────────────────────────────────────────

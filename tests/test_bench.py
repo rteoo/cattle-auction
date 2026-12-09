@@ -7,6 +7,32 @@ import pytest
 from bench import analyze, run_single
 
 
+def test_capped_replay_counts_failed_attempts_and_rejects_oversized_input(monkeypatch):
+    from bench.capped_replay import PilotClient
+    from pipeline.extractor import LLMClient
+
+    client = PilotClient.__new__(PilotClient)
+    client.remaining = [1]
+
+    def rejected(self, system, user, max_retries):
+        assert max_retries == 0
+        raise RuntimeError("service unavailable")
+
+    monkeypatch.setattr(LLMClient, "complete", rejected)
+    with pytest.raises(ValueError, match="input limit"):
+        client.complete("", "á" * 13000)
+    assert client.remaining == [1]
+    with pytest.raises(RuntimeError, match="unavailable"):
+        client.complete("", "Lote 42")
+    with pytest.raises(ValueError, match="exhausted"):
+        client.complete("", "Lote 43")
+
+
+def test_matched_replay_rejects_invalid_video_id_before_opening_paths(tmp_path):
+    with pytest.raises(ValueError, match="11-character"):
+        run_single.replay("..", None, tmp_path, tmp_path)
+
+
 def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, allow_nan=True), encoding="utf-8")
@@ -107,7 +133,8 @@ def test_replay_resumes_only_the_same_effort_and_inputs(tmp_path, monkeypatch):
     _write_json(video_dir / f"ocr_results_{video_id}.json", {})
     for name in ("prompts/extraction.txt", "prompts/settlement.txt", "pipeline/settlement.py",
                  "pipeline/board_evidence.py", "pipeline/extractor.py",
-                 "models/lot.py", "pipeline/aggregator.py", "pipeline/transcript_quality.py", "uv.lock"):
+                 "models/lot.py", "models/cattle_classification.py", "pipeline/aggregator.py",
+                 "pipeline/transcript_quality.py", "uv.lock"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture", encoding="utf-8")
@@ -136,6 +163,16 @@ def test_replay_resumes_only_the_same_effort_and_inputs(tmp_path, monkeypatch):
     assert calls == ["low", "medium", "medium"]
     directory = tmp_path / "bench_results" / video_id / "gpt-6-luna__medium"
     assert len(list(directory.glob("*/summary.json"))) == 2
+
+    client = OfflineClient("openai", "gpt-6-luna", reasoning_effort="medium")
+    assert run_single.replay(
+        video_id, client, video_dir, tmp_path / "bench_results",
+        backend_identity={"name": "llama.cpp", "model_sha256": "fixture"}, variant="local",
+    ) == 0
+    local_summary, _ = analyze._load_run(tmp_path / "bench_results" / video_id / "local")
+    assert local_summary["provider"] == "llama.cpp"
+    assert local_summary["api_contract"] == "openai"
+    assert calls == ["low", "medium", "medium", "medium"]
 
 
 def test_price_median_stays_finite_at_float_limits():

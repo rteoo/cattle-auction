@@ -213,3 +213,23 @@ def test_cli_uses_metadata_runtimes_and_only_installed_components():
     assert command.index("--no-js-runtimes") < command.index("--js-runtimes")
     assert "--no-remote-components" in command
     assert "--remote-components" not in command
+
+
+def test_archive_supplies_audio_and_ocr_without_a_second_download(tmp_path, monkeypatch):
+    commands = []
+
+    def fake_run(cmd, check):
+        commands.append(cmd)
+        if "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).with_suffix(".mkv").write_bytes(b"broadcast")
+        else:
+            Path(cmd[cmd.index("-y") - 1]).write_bytes(b"decoded audio")
+
+    monkeypatch.setattr(downloader.subprocess, "run", fake_run)
+    url = "https://youtu.be/abcdefghijk"
+    archive = downloader.download_archive(url, tmp_path, "abcdefghijk", 480)
+    assert downloader.download_archive(url, tmp_path, "abcdefghijk", 480) == archive
+    assert downloader.download_ocr_video(url, tmp_path, "abcdefghijk") == archive
+    assert downloader.download_audio(url, tmp_path, "abcdefghijk").read_bytes() == b"decoded audio"
+    assert len(commands) == 2
+    assert commands[1][commands[1].index("-i") + 1] == str(archive)

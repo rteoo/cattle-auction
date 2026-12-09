@@ -84,3 +84,88 @@ def test_initialize_rejects_unrelated_database(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT unrelated FROM auctions").fetchall() == [("preserve",)]
         assert db.execute("PRAGMA user_version").fetchone() == (0,)
+
+
+@pytest.fixture
+def v1_history(tmp_path):
+    path = tmp_path / "v1.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        for statement in history._SCHEMA_V1:
+            db.execute(statement)
+        db.execute(f"PRAGMA application_id = {history._APPLICATION_ID}")
+        db.execute("PRAGMA user_version = 1")
+        db.executemany(
+            "INSERT INTO auctions (video_id, video_url, city) VALUES (?, ?, ?)",
+            [("first", "https://youtu.be/first", "Rio Verde"), ("other", "https://youtu.be/other", "Mineiros")],
+        )
+        db.executemany(
+            """
+            INSERT INTO lots (video_id, lot_number, category, sex, unit_price_cents, sold, price_needs_review)
+            VALUES (?, ?, ?, ?, ?, 1, 0)
+            """,
+            [
+                ("first", "07A", "bois gordos", "macho", 310050),
+                ("other", "09", "reposição", None, 250000),
+                ("other", "10", "vacas boiadeiras", "fêmea", 280000),
+            ],
+        )
+    return path
+
+
+def test_v1_history_backfills_once_and_replaces_only_the_rerun(v1_history, monkeypatch):
+    with closing(sqlite3.connect(v1_history)) as db:
+        view_before = db.execute("SELECT * FROM confirmed_prices ORDER BY lot_number").fetchall()
+        auctions_before = db.execute("SELECT * FROM auctions ORDER BY video_id").fetchall()
+
+    history.initialize(v1_history)
+
+    def unexpected_reclassification(*args):
+        pytest.fail("Opening an upgraded history should not reclassify existing rows.")
+
+    monkeypatch.setattr(history, "classify_cattle", unexpected_reclassification)
+    history.initialize(v1_history)
+
+    categories = "SELECT lot_number, category, raw_category, standard_category, market_category FROM lots ORDER BY lot_number"
+    with closing(sqlite3.connect(v1_history)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT * FROM confirmed_prices ORDER BY lot_number").fetchall() == view_before
+        assert db.execute("SELECT * FROM auctions ORDER BY video_id").fetchall() == auctions_before
+        assert db.execute(categories).fetchall() == [
+            ("07A", "bois gordos", None, "boi gordo", "boi gordo"),
+            ("09", "reposição", None, None, None),
+            ("10", "vacas boiadeiras", None, "vaca magra", None),
+        ]
+
+        correction = Lot(lot_number="08B", category="vaca", raw_category="VACAS GORDAS", sex="fêmea",
+                         unit_price="3.250,75", sold=True)
+        history.save(v1_history, auction("first", [correction], city="Jataí"))
+
+        assert db.execute("SELECT city FROM auctions ORDER BY video_id").fetchall() == [("Jataí",), ("Mineiros",)]
+        assert db.execute(categories).fetchall() == [
+            ("08B", "vaca", "VACAS GORDAS", "vaca gorda", "vaca gorda"),
+            ("09", "reposição", None, None, None),
+            ("10", "vacas boiadeiras", None, "vaca magra", None),
+        ]
+        assert db.execute("SELECT unit_price_cents FROM confirmed_prices WHERE lot_number = '08B'").fetchone() == (325075,)
+
+
+def test_failed_v1_backfill_rolls_back_schema_and_records(v1_history, monkeypatch):
+    def broken_classification(*args):
+        raise ValueError("failed during backfill")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history, "classify_cattle", broken_classification)
+        with pytest.raises(history.HistoryError, match="Could not open SQLite history"):
+            history.initialize(v1_history)
+
+    with closing(sqlite3.connect(v1_history)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert "raw_category" not in {column[1] for column in db.execute("PRAGMA table_info(lots)")}
+        assert db.execute("SELECT lot_number, category FROM confirmed_prices ORDER BY lot_number").fetchall() == [
+            ("07A", "bois gordos"), ("09", "reposição"), ("10", "vacas boiadeiras"),
+        ]
+
+    history.initialize(v1_history)
+    with closing(sqlite3.connect(v1_history)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)

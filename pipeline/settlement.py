@@ -12,6 +12,11 @@ from pipeline.checkpoint import write_json
 _SOURCE_LINE = re.compile(r"^\[(\d{2,}:\d{2}:\d{2})\] (ÁUDIO|TELA): (.+)$")
 _CURRENCY_TOKEN = re.compile(r"(?<![\d.,])\d+(?:\.\d{3})*(?:,\d{1,2})?(?![\d.,])")
 _MAX_TARGETS = 8
+_NO_SALE = re.compile(r"\b(?:n[ãa]o\s+(?:foi\s+)?(?:vendid[oa]|arrematad[oa]|vendeu|vendi|saiu)|"
+                      r"sem\s+venda|retirad[oa]|retirou|lote\s+recusado)\b", re.I)
+_SALE = re.compile(r"\b(?:vendid[oa]s?|arrematad[oa]s?|comprou|levou|arrematou|vendi|"
+                   r"fechou\s+(?:a venda|o lote)|bateu\s+o\s+martelo)\b", re.I)
+_NEGATED_BUYER = re.compile(r"\b(?:n[ãa]o|nem|ningu[eé]m)\s+(?:comprou|levou|arrematou)\b", re.I)
 
 
 def _seconds(timestamp: str | None) -> int | None:
@@ -41,10 +46,20 @@ def _citation(sources, timestamp, quote):
             if needle in " ".join(body.casefold().split())]
 
 
+def _supports_outcome(lines, sold: bool) -> bool:
+    for _, body in lines:
+        negative = _NO_SALE.search(body)
+        if (not sold and negative) or (sold and not negative and not _NEGATED_BUYER.search(body)
+                                       and _SALE.search(body)):
+            return True
+    return False
+
+
 def _review_update(lot: Lot, answer: dict, sources, bounds: tuple[float, float]) -> Lot | None:
     sold = answer.get("sold")
     sale_time, sale_quote = answer.get("sale_timestamp"), answer.get("sale_quote")
-    if type(sold) is not bool or not _citation(sources, sale_time, sale_quote):
+    if (type(sold) is not bool or not _supports_outcome(_citation(sources, sale_time, sale_quote), sold)
+            or not _supports_outcome([("", sale_quote)], sold)):
         return None
     update = {"sold": sold, "sale_timestamp": sale_time}
     if sold is False:
@@ -66,9 +81,9 @@ def _review_update(lot: Lot, answer: dict, sources, bounds: tuple[float, float])
     if price and price > 0:
         update.update(unit_price=price, total_price=None, raw_price=price_quote,
                       price_basis="per_head", price_timestamp=price_time, price_needs_review=False)
-    elif (lot.sold is not True or lot.unit_price is None or lot.price_needs_review
-          or not bounds[0] <= lot.unit_price <= bounds[1]):
-        update.update(unit_price=None, total_price=None, price_needs_review=True)
+    else:
+        update.update(unit_price=None, total_price=None, price_needs_review=True,
+                      price_basis=None, price_timestamp=None)
     return lot.model_copy(update=update)
 
 
@@ -90,6 +105,9 @@ def reconcile_settlements(lots: dict[str, Lot], windows: list[Window], client,
     sources = _source_lines(windows)
     grouped = defaultdict(list)
     for lot in lots.values():
+        # An OCR board or spoken bid can have a valid timestamp without closing the sale.
+        if lot.sold is not None and not _supports_outcome(sources.get(lot.sale_timestamp, ()), lot.sold):
+            disputed.add(lot.lot_number)
         lo, hi = bounds
         if (lot.lot_number not in disputed and lot.sold is True and lot.unit_price and not lot.price_needs_review
                 and lo <= lot.unit_price <= hi and lot.sale_timestamp in sources):

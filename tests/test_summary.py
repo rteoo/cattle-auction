@@ -20,6 +20,25 @@ def lot(lot_number, sex, category, num_animals, unit_price=None, sold=None, bree
     )
 
 
+def test_standard_category_comparison_preserves_auction_terms_and_unmapped_lots():
+    lots = [
+        Lot(lot_number=1, category="vaca", raw_category="VACAS BOIADEIRAS", num_animals=2,
+            sold=True, unit_price=3000),
+        Lot(lot_number=2, category="vaca magra", num_animals=1, sold=True, unit_price=2400),
+        Lot(lot_number=3, category="vaca", raw_category="reposição", num_animals=4,
+            sold=True, unit_price=1000),
+    ]
+    summary = _calculate_summary(lots)
+    assert summary["standard_category_prices"] == {"vaca magra": 2800}
+    per_arroba = lots[0].model_copy(update={"price_basis": "per_arroba", "unit_price": 300})
+    assert _calculate_summary([per_arroba])["standard_category_prices"] == {}
+    assert summary["category_crosswalk"] == [
+        {"auction_category": "VACAS BOIADEIRAS", "standard_category": "vaca magra", "lots": 1},
+        {"auction_category": "vaca magra", "standard_category": "vaca magra", "lots": 1},
+        {"auction_category": "reposição", "standard_category": None, "lots": 1},
+    ]
+
+
 def test_lot_table_labels_disputed_and_unconfirmed_prices(monkeypatch):
     output = StringIO()
     monkeypatch.setattr(main, "console", Console(file=output, width=160))

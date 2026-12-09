@@ -4,6 +4,7 @@ Campos de cada objeto:
 - lot_number: string obrigatória, rótulo exato anunciado ou mostrado. Não remova zeros à esquerda, altere maiúsculas ou descarte prefixos e sufixos. Por exemplo, "0" e "00" podem ser dois lotes diferentes. Identificadores como "19A" e "03-B" não são "19" e "3". Quando a tela mostra o rótulo e o áudio diz apenas o número, use a grafia visual para a mesma negociação.
 - sex: "macho", "fêmea", "misto" ou null. Inferir do gênero da categoria se explícita. Não marque misto sem evidência de ambos os sexos.
 - category: categoria em português no singular, incluindo condição relevante quando explícita, por exemplo "vaca parida".
+- raw_category: copie literalmente a expressão que identifica a categoria deste lote na tela ou na transcrição, incluindo qualificadores como "de desmama", "magras" ou "com cria ao pé". Separe quantidade, raça e idade. Sem expressão identificável, use null.
 - num_animals: quantidade de animais, inteiro positivo ou null. O rótulo do lote não é a quantidade.
 - age_months: idade em meses, inteiro ou null.
 - breed: raça ou grau de sangue, ou null. "Anelorado" não é equivalente a "Nelore".

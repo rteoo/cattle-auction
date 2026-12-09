@@ -28,6 +28,25 @@ class _FakeClient:
         self.n_calls = 3
 
 
+def test_download_only_caches_multiple_archives_before_creating_clients(tmp_path, monkeypatch):
+    ids = ["abcdefghijk", "zyxwvutsrqp"]
+    saved = []
+    monkeypatch.setattr(main.downloader, "get_video_info", lambda *args: {})
+
+    def download(url, directory, video_id, height):
+        saved.append((directory.name, height))
+        return directory / "archive.mkv"
+
+    monkeypatch.setattr(main.downloader, "download_archive", download)
+    monkeypatch.setattr(main.extractor, "LLMClient", lambda **kwargs: pytest.fail("inference during download"))
+    result = CliRunner().invoke(main.cli, [
+        *(f"https://youtu.be/{video_id}" for video_id in ids),
+        "--output-dir", str(tmp_path), "--download-only", "--ocr-video-height", "720",
+    ])
+    assert result.exit_code == 0, result.output
+    assert saved == [(video_id, 720) for video_id in ids]
+
+
 def _install_stubs(monkeypatch, tmp_path, *, segments, duration=3600.0):
     """Stub every pipeline stage so only main's wiring is exercised."""
     captured = {}

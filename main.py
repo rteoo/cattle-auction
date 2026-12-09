@@ -1,10 +1,12 @@
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 import click
+import yt_dlp
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -25,6 +27,11 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
 
 @click.command()
 @click.argument("urls", nargs=-1)
+@click.option("--download-only", is_flag=True, help="Cache complete audio/video broadcasts for later analysis.")
+@click.option("--ocr-region", type=(click.IntRange(min=0), click.IntRange(min=0),
+                                   click.IntRange(min=1), click.IntRange(min=1)),
+              metavar="X Y WIDTH HEIGHT",
+              help="OCR a known board rectangle in source-frame pixels, with full-frame fallback.")
 @click.option(
     "--batch-file",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -145,6 +152,8 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
 )
 def cli(
     urls,
+    download_only,
+    ocr_region,
     batch_file,
     batch_name,
     stop_on_error,
@@ -168,6 +177,25 @@ def cli(
     if not batch_urls:
         raise click.UsageError("Provide at least one YouTube URL or use --batch-file.")
 
+    if download_only:
+        failures = []
+        for url in batch_urls:
+            try:
+                video_id = downloader.get_video_id(url)
+                directory = Path(output_dir) / video_id
+                directory.mkdir(parents=True, exist_ok=True)
+                downloader.get_video_info(url, directory, video_id)
+                archive = downloader.download_archive(url, directory, video_id, int(ocr_video_height))
+                click.echo(str(archive))
+            except (OSError, ValueError, subprocess.CalledProcessError, yt_dlp.utils.DownloadError) as exc:
+                failures.append(url)
+                click.echo(f"Download failed for {url}: {exc}", err=True)
+                if stop_on_error:
+                    break
+        if failures:
+            raise click.ClickException(f"{len(failures)} broadcast download(s) failed.")
+        return
+
     if sqlite_db is not None:
         try:
             history.initialize(sqlite_db)
@@ -179,6 +207,7 @@ def cli(
         report = _run_batch(
             batch_urls,
             provider=provider,
+            ocr_region=ocr_region,
             output_dir=output_dir,
             transcriber=transcriber,
             whisper_model=whisper_model,
@@ -204,6 +233,7 @@ def cli(
     result = _run_single_url(
         batch_urls[0],
         provider=provider,
+        ocr_region=ocr_region,
         output_dir=output_dir,
         transcriber=transcriber,
         whisper_model=whisper_model,
@@ -241,6 +271,7 @@ def _run_single_url(
     show_table,
     frame_sampling="interval",
     safety_interval=60,
+    ocr_region=None,
 ):
     model = extractor.default_model(provider)
     client = extractor.LLMClient(provider=provider, model=model)
@@ -331,7 +362,8 @@ def _run_single_url(
     # ── Stage 5: OCR ─────────────────────────────────────────────────────
     _stage("5/7", "Run OCR on screenshots")
     t0 = time.time()
-    ocr_results = ocr.run_ocr(shots, output_path=run_dir / f"ocr_results_{video_id}.json")
+    ocr_options = {"region": ocr_region} if ocr_region else {}
+    ocr_results = ocr.run_ocr(shots, output_path=run_dir / f"ocr_results_{video_id}.json", **ocr_options)
     _done(t0)
 
     # ── Stage 6: Extract lots ─────────────────────────────────────────────
@@ -451,6 +483,7 @@ def _run_batch(
     frame_sampling="interval",
     safety_interval=60,
     sqlite_db=None,
+    ocr_region=None,
 ):
     output_root = Path(output_dir)
     report_dir = _batch_report_dir(output_root, batch_name)
@@ -470,6 +503,7 @@ def _run_batch(
             result = _run_single_url(
                 url,
                 provider=provider,
+                ocr_region=ocr_region,
                 output_dir=output_dir,
                 transcriber=transcriber,
                 whisper_model=whisper_model,
@@ -536,6 +570,8 @@ def _batch_success_item(index: int, result: AuctionResult, output_root: Path) ->
         "top_category": top_category,
         "category_animals": category_animals,
         "category_prices": summary.get("category_prices", {}),
+        "category_crosswalk": summary.get("category_crosswalk", []),
+        "standard_category_prices": summary.get("standard_category_prices", {}),
     }
 
 
@@ -871,7 +907,9 @@ def _calculate_summary(lots: list) -> dict:
 
     # Animal count by category (all categories, sorted by count desc)
     cat_counter = Counter()
+    category_crosswalk = Counter()
     for lot in lots:
+        category_crosswalk[(lot.raw_category or lot.category, lot.standard_category)] += 1
         if lot.num_animals:
             cat_counter[lot.category or "categoria indefinida"] += lot.num_animals
     category_animals = dict(cat_counter.most_common())
@@ -880,6 +918,7 @@ def _calculate_summary(lots: list) -> dict:
     priced_lots = [
         lot for lot in lots
         if lot.sold is True and not lot.price_needs_review
+        and lot.price_basis in (None, "per_head")
         and lot.unit_price and lot.unit_price > 0 and lot.num_animals and lot.num_animals > 0
     ]
     priced_animals = sum(lot.num_animals for lot in priced_lots)
@@ -891,10 +930,15 @@ def _calculate_summary(lots: list) -> dict:
     # Avg price by category
     cat_price_totals: dict = defaultdict(float)
     cat_priced_animals: dict = defaultdict(int)
+    standard_totals: dict = defaultdict(float)
+    standard_heads: dict = defaultdict(int)
     for lot in priced_lots:
         if lot.category:
             cat_price_totals[lot.category] += lot.unit_price * lot.num_animals
             cat_priced_animals[lot.category] += lot.num_animals
+        if lot.standard_category:
+            standard_totals[lot.standard_category] += lot.unit_price * lot.num_animals
+            standard_heads[lot.standard_category] += lot.num_animals
     category_prices = {
         cat: cat_price_totals[cat] / cat_priced_animals[cat]
         for cat in cat_price_totals
@@ -910,6 +954,13 @@ def _calculate_summary(lots: list) -> dict:
         "lots_with_unknown_headcount": sum(lot.num_animals is None for lot in lots),
         "sex_animals": sex_animals,
         "category_animals": category_animals,
+        "category_crosswalk": [
+            {"auction_category": label, "standard_category": standard, "lots": count}
+            for (label, standard), count in category_crosswalk.most_common()
+        ],
+        "standard_category_prices": {
+            category: total / standard_heads[category] for category, total in standard_totals.items()
+        },
         "avg_price": avg_price,
         "category_prices": category_prices,
         "sold": sold,

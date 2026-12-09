@@ -134,6 +134,8 @@ uv run --frozen python main.py --batch-file links.txt --batch-name maio-2026 [OP
 | `--screenshot-interval` | `30` | Seconds between frames in interval sampling |
 | `--safety-interval` | `60` | Scene sampling: seconds between safety-grid frames added to detections |
 | `--ocr-video-height` | `480` | OCR video height: `480` or `720` |
+| `--ocr-region X Y WIDTH HEIGHT` | full frame | Enlarge a calibrated board rectangle 2× for OCR. Frames without a readable lot marker in the rectangle use the full frame. |
+| `--download-only` | off | Cache completed, playable broadcasts and their metadata ahead of analysis. |
 | `--output-dir` | `output` | Base directory for JSON and media outputs |
 | `--sqlite-db` | off | Save completed results to a dedicated SQLite file |
 | `--no-resume` | off | Recompute derived checkpoints; downloaded media is kept |
@@ -283,6 +285,74 @@ minutes, OCR of ~600 frames 5–10, and extraction of ~30 windows 3–8. Downloa
 depend on the network.
 
 ## Benchmarking
+
+If you have a channel discovery summary, select one candidate per recorded
+state and up to two channels with unknown locations. The CSV records each
+choice and its location evidence. The text file feeds the download command.
+
+```bash
+uv run --frozen python -m bench.select_channels channel_summary.csv --per-state 1 --unknown 2 --batch-file links.txt --selection-file selection.csv
+```
+
+To build a reusable corpus, put one completed auction URL per line and download
+the broadcasts before choosing models. Both commands use the same output root
+and height. The first command saves playable audio/video and metadata. The
+second reuses that media and runs the normal analysis stages.
+
+```bash
+uv run --frozen python main.py --batch-file links.txt --output-dir CORPUS --download-only
+uv run --frozen python main.py --batch-file links.txt --output-dir CORPUS
+```
+
+For a low-cost matched comparison, select short excerpts (at most three
+minutes) from the downloaded broadcasts. Keep each source video ID, original
+start time and duration with the excerpt. Include waiting slates as well as
+active bidding and closing calls. Benchmark timestamps start at the clip.
+
+```bash
+uv run --frozen python -m bench.clip_evidence CLIP.mp4 VIDEO_ID --output EVIDENCE --groq-model whisper-large-v3-turbo
+```
+
+This writes a 16 kHz mono WAV under `EVIDENCE/VIDEO_ID/<clip SHA-256>/` for
+local transcription, plus timestamped Groq segments in a model subdirectory.
+Omit `--groq-model` to prepare audio offline. Compare the same frames and
+save their timestamp-to-lines map as `ocr_results_VIDEO_ID.json` beside the
+selected transcript. Use `--results-dir` on the extraction replay to keep
+each set of predictions on the corpus drive. Different inputs, prompts or
+model configurations receive separate fingerprints.
+
+Use `python -m bench.capped_replay --help` for an OpenAI comparison with a
+shared request allowance and bounded inputs. Use `python -m bench.local_replay --help`
+to run the same extractor and settlement prompts against an installed
+llama.cpp executable and GGUF model. Each replay directory contains its input
+hashes, output lots, elapsed time and recorded token counts.
+
+### Cattle categories across auctions
+
+Each lot retains its reported `category` and can carry `raw_category`, the
+wording found in the transcript or OCR. `standard_category` groups explicit
+PT-BR terms for cross-auction reporting. For example, `vacas boiadeiras` maps
+to `vaca magra`. A label such as `machos` records sex and leaves the category
+open. Breeding condition and weaning qualifiers remain meaningful.
+The replacement categories follow [Scot Consultoria's table](https://www.scotconsultoria.com.br/cotacoes/reposicao/).
+
+The separate `market_category` identifies an explicit finished-cattle class.
+A CEPEA boi-gordo series can describe finished steers. The DATAGRO cache
+also distinguishes finished cows and heifers. Neither local series supplies a
+replacement-calf quote.
+A price comparison still requires compatible units, location, date and animal
+specification. A bid per head cannot be compared directly with a finished-cattle
+quote per arroba. [DATAGRO indicator methodology](https://www.datagro.com/docs/public/Metodologia_do_Indicador_de_Precos_do_Boi_DATAGRO.pdf)
+
+The batch JSON includes each auction's `category_crosswalk` with lot counts
+and `standard_category_prices` with headcount-weighted confirmed per-head
+prices. Unmapped descriptions are available for review. Historical lots without
+a source phrase can be classified from their existing category.
+
+Opening a v1 auction history with `--sqlite-db` upgrades it transactionally
+to v2. Existing rows receive derived categories from the stored category and
+sex. The original source wording is available only for newly observed lots.
+Use the v2 CLI for subsequent writes.
 
 To score saved output, run `bench/analyze.py` on the result and reference files.
 It runs offline.

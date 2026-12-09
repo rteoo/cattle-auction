@@ -91,3 +91,11 @@ class TestSparseCoverage:
         result = check_transcript(segments, audio_duration=None)
         assert result.status == "ok"
         assert result.warning == ""
+
+
+def test_periodic_music_slate_drops_only_empty_speech_evidence():
+    segments = [Segment(t, t + 5.12, text) for t, text in
+                [(0, "E aí"), (30, "E aí"), (60, "Música"), (90, "E aí")]]
+    assert check_transcript(segments).segments == []
+    segments[2] = Segment(60, 63, "Lote 071, seis bezerros.")
+    assert check_transcript(segments).segments == segments

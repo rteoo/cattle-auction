@@ -37,6 +37,7 @@ def main(argv=None):
     parser.add_argument("model")
     parser.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--input-dir", type=Path, help="Directory containing the video checkpoints")
+    parser.add_argument("--results-dir", type=Path, help="Root directory for content-addressed model results")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", args.video_id):
         parser.error("video_id must be an 11-character YouTube video identifier")
@@ -46,8 +47,24 @@ def main(argv=None):
         parser.error("--reasoning-effort requires the OpenAI provider")
 
     load_dotenv(ROOT / ".env")
-    video_id = args.video_id
-    video_dir = args.input_dir or ROOT / "output" / video_id
+    try:
+        client = LLMClient(args.provider, args.model, reasoning_effort=args.reasoning_effort)
+    except (OSError, ValueError) as exc:
+        print(f"{args.video_id}: benchmark could not start ({exc})", file=sys.stderr)
+        return 1
+    return replay(
+        args.video_id, client, args.input_dir or ROOT / "output" / args.video_id,
+        args.results_dir or ROOT / "bench_results",
+    )
+
+
+def replay(
+    video_id: str, client: LLMClient, video_dir: Path, results_dir: Path,
+    *, backend_identity: dict | None = None, variant: str | None = None,
+) -> int:
+    """Run matched evidence through the production extractor with the supplied client."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise ValueError("Expected an 11-character YouTube video identifier")
     files = {
         "transcript": video_dir / f"transcript_{video_id}.json",
         "ocr": video_dir / f"ocr_results_{video_id}.json",
@@ -57,6 +74,7 @@ def main(argv=None):
         "board_evidence": ROOT / "pipeline" / "board_evidence.py",
         "parser": ROOT / "pipeline" / "extractor.py",
         "lot_schema": ROOT / "models" / "lot.py",
+        "cattle_classification": ROOT / "models" / "cattle_classification.py",
         "aggregator": ROOT / "pipeline" / "aggregator.py",
         "transcript_quality": ROOT / "pipeline" / "transcript_quality.py",
         "runner": Path(__file__),
@@ -67,20 +85,24 @@ def main(argv=None):
         files["video_info"] = video_info
 
     try:
-        client = LLMClient(args.provider, args.model, reasoning_effort=args.reasoning_effort)
         options = client.completion_options()
-        run_id, manifest = _run_fingerprint(
-            {"video_id": video_id, "provider": args.provider, "model": args.model, "request_options": options},
-            files,
-        )
+        configuration = {
+            "video_id": video_id, "provider": client.provider, "model": client.model, "request_options": options,
+        }
+        if backend_identity is not None:
+            configuration["provider"] = backend_identity["name"]
+            configuration["api_contract"] = client.provider
+            configuration["backend"] = backend_identity
+        run_id, manifest = _run_fingerprint(configuration, files)
     except (OSError, ValueError) as exc:
         print(f"{video_id}: benchmark could not start ({exc})", file=sys.stderr)
         return 1
 
-    model_safe = args.model.replace("/", "_").replace(":", "_")
-    effort = options.get("reasoning_effort")
-    variant = model_safe + (f"__{effort}" if effort else "")
-    variant_dir = ROOT / "bench_results" / video_id / variant
+    if variant is None:
+        model_safe = client.model.replace("/", "_").replace(":", "_")
+        effort = options.get("reasoning_effort")
+        variant = model_safe + (f"__{effort}" if effort else "")
+    variant_dir = results_dir / video_id / variant
     out_dir = variant_dir / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / "summary.json"

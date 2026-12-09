@@ -161,7 +161,7 @@ def extract_lots(
         client,
         system_prompt,
         windows,
-        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 5},
+        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 7},
     )
     cached = _load_cached_checkpoint(output_path, provenance, _load, "Lots", allow_legacy=False)
     try:
@@ -209,8 +209,25 @@ def extract_lots(
         print(f"  Extracting window {i}/{total}: {window.label}")
 
         try:
-            response = getattr(client, "complete_lots", client.complete)(system_prompt, user_content)
-            new_lots = _parse_response(response)
+            complete = getattr(client, "complete_lots", client.complete)
+            response = complete(system_prompt, user_content)
+            try:
+                new_lots = _parse_response(response)
+            except ValueError as exc:
+                if "invalid lot_number" not in str(exc):
+                    raise
+                # An invalid identifier rejects the entire window, including valid lots.
+                # Retry once against the original evidence and keep normal validation.
+                record["retried_invalid_id"] = True
+                correction = ("\nA resposta incluiu um identificador inválido. Confira os rótulos na "
+                              "evidência original. Preserve zeros e sufixos. Omita entradas sem rótulo "
+                              "identificável; se não houver nenhuma, retorne a lista vazia.")
+                new_lots = _parse_response(complete(system_prompt + correction, user_content))
+            for lot in new_lots:
+                if lot.raw_category:
+                    match = re.search(r"(?<![^\W\d_])" + re.escape(lot.raw_category) + r"(?![^\W\d_])",
+                                      window.combined_text, re.IGNORECASE)
+                    lot.raw_category = match.group() if match else None
         except Exception as e:
             print(f"  WARNING: LLM call failed for window {i}: {e}")
             record["status"] = "rejected" if isinstance(e, ValueError) else "failed"
@@ -495,7 +512,7 @@ def _lot_has_window_support(lot_number: str, window: Window) -> bool:
     text = window.combined_text
     label = re.escape(str(lot_number))
     patterns = [
-        rf"\b(?i:LOTE)\s*[:#-]?\s*{label}(?![\w/-]|\.[A-Za-z0-9])",
+        rf"\b(?i:LOTE)\s*[:#-]?\s*{label}(?![\w/-]|\.[A-Za-z0-9]| [A-Za-z]\s*(?:[-|]|$))",
         rf"\b(?i:LOTE)\s*\|(?:[^|\n]*\|)*?\s*{label}\s*(?:\||$)",
     ]
     return any(re.search(pattern, text, re.MULTILINE) for pattern in patterns)
