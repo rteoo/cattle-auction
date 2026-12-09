@@ -11,7 +11,7 @@ from models.lot import Lot, coerce_price_value, lot_number_sort_key, price_to_ce
 from pipeline.aggregator import Window
 from pipeline.board_evidence import (
     apply_stamped_sales, collect_boards, filter_unmarked_lot_ids,
-    finalize_board_evidence, group_offerings, offering_key,
+    finalize_board_evidence, group_offerings, live_frame_owners, offering_key,
 )
 from pipeline.checkpoint import write_json
 from pipeline.settlement import reconcile_settlements
@@ -395,15 +395,7 @@ def extract_lots(
             key for key, observations in observations_by_offering.items()
             if key in lots_by_number and len({lot.sold for lot in observations if lot.sold is not None}) > 1
         } - stamped_sales
-        frame_owners = {}
-        for key, frames in boards_by_offering.items():
-            if key in lots_by_number:
-                for board in frames:
-                    if board.live:
-                        owner = frame_owners.setdefault(board.time, key)
-                        if owner != key:
-                            frame_owners[board.time] = None
-        live_frames = {time: key for time, key in frame_owners.items() if key is not None}
+        live_frames = live_frame_owners(boards_by_offering, set(lots_by_number))
         updates = reconcile_settlements(lots_by_number, windows, client, settlement_prompt,
                                         bounds, settlement_path, provenance, disputed,
                                         confirmed=stamped_sales, live_frames=live_frames,

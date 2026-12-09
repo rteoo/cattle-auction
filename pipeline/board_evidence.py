@@ -133,7 +133,7 @@ def _calculator_head_price(tokens: list[str], index: int, description: str) -> i
     return None
 
 
-def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | None:
+def _board(time: int, text: str, labels, *, discover: bool = False, read_live_label: bool = False) -> Board | None:
     tokens = [token.strip() for token in text.split("|")]
     headings = {_letters(token) for token in tokens}
     per_head = bool(headings & _PER_HEAD_HEADERS)
@@ -169,6 +169,8 @@ def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | N
         fields = tokens[header + 1:]
         ids = {token for i, token in enumerate(tokens) if i > header and i not in currency_positions
                and token in labels}
+        if read_live_label and per_head and fields and re.fullmatch(r"\d+(?:[A-Za-z]|[./-][A-Za-z0-9]+)?", fields[0]):
+            ids.add(fields[0])
         if len(ids) != 1:
             return None
         label = ids.pop()
@@ -191,13 +193,14 @@ def offering_key(lot: Lot) -> str:
     return lot.lot_number if lot.offering_index == 1 else f"{lot.lot_number}#{lot.offering_index}"
 
 
-def collect_boards(windows: list[Window], labels: set[str], *, discover: bool = False) -> dict[str, list[Board]]:
+def collect_boards(windows: list[Window], labels: set[str], *, discover: bool = False,
+                   read_live_label: bool = False) -> dict[str, list[Board]]:
     boards = defaultdict(list)
     for timestamp, entries in _source_lines(windows).items():
         when = _seconds(timestamp)
         for medium, text in entries:
             if (medium == "TELA" and when is not None
-                    and (board := _board(when, text, labels, discover=discover))):
+                    and (board := _board(when, text, labels, discover=discover, read_live_label=read_live_label))):
                 boards[board.label].append(board)
     return dict(boards)
 
@@ -260,6 +263,17 @@ def group_offerings(observations: list[Lot], boards: dict[str, list[Board]]) -> 
                     continue
             grouped[key].append(lot.model_copy(update={"offering_index": index}))
     return grouped, assigned_boards
+
+
+def live_frame_owners(boards: dict[str, list[Board]], offering_keys: set[str]) -> dict[int, str]:
+    owners: dict[int, str | None] = {}
+    for key, frames in boards.items():
+        if key not in offering_keys:
+            continue
+        for board in frames:
+            if board.live and owners.setdefault(board.time, key) != key:
+                owners[board.time] = None
+    return {when: owner for when, owner in owners.items() if owner is not None}
 
 
 def _time_label(seconds: int) -> str:

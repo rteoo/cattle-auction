@@ -278,7 +278,7 @@ def _bidding_continued(timestamp, periods, board_prices):
                for (_, previous), (t, price) in zip(quotes, quotes[1:]))
 
 
-def _direct_review(lot, evidence: _OfferingEvidence, bounds):
+def _direct_review(lot, evidence: _OfferingEvidence, bounds, *, allow_congratulations=True):
     decisions = []
     for timestamp in sorted(evidence.board_linked | evidence.recaps.keys(), key=_seconds):
         recap_lines = evidence.recaps.get(timestamp, ())
@@ -290,7 +290,8 @@ def _direct_review(lot, evidence: _OfferingEvidence, bounds):
                                             or _WITHDRAWAL.search(body)):
                     continue
                 sold = False
-            elif recap_lines or _DIRECT_SALE.search(body) or _CONGRATULATIONS.search(body):
+            elif (recap_lines or _DIRECT_SALE.search(body) or _PURCHASE_CONFIRMATION.search(body)
+                  or allow_congratulations and _CONGRATULATIONS.search(body)):
                 sold = True
             else:
                 continue

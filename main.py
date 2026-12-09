@@ -15,9 +15,10 @@ from rich.console import Console
 from rich.table import Table
 
 from models.lot import AuctionResult
-from pipeline import aggregator, costs, downloader, extractor, history, ocr, screenshotter
+from pipeline import aggregator, costs, downloader, extractor, history, ocr, parakeet, screenshotter
 from pipeline import transcriber as transcriber_mod
 from pipeline.checkpoint import write_json
+from pipeline.closing_review import audit_primary_prices
 from pipeline.transcript_quality import check_transcript
 
 console = Console()
@@ -94,6 +95,11 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
     help="Path to ggml model file for whisper.cpp (auto-detected if omitted).",
 )
 @click.option(
+    "--parakeet-model",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Run a local Parakeet closing pass for unresolved lots using this GGUF model.",
+)
+@click.option(
     "--screenshot-interval",
     type=click.IntRange(min=1),
     default=screenshotter.EVIDENCE_INTERVAL,
@@ -162,6 +168,7 @@ def cli(
     transcriber,
     whisper_model,
     cpp_model,
+    parakeet_model,
     screenshot_interval,
     frame_sampling,
     safety_interval,
@@ -211,6 +218,7 @@ def cli(
             transcriber=transcriber,
             whisper_model=whisper_model,
             cpp_model=cpp_model,
+            parakeet_model=parakeet_model,
             screenshot_interval=screenshot_interval,
             frame_sampling=frame_sampling,
             safety_interval=safety_interval,
@@ -237,6 +245,7 @@ def cli(
         transcriber=transcriber,
         whisper_model=whisper_model,
         cpp_model=cpp_model,
+        parakeet_model=parakeet_model,
         screenshot_interval=screenshot_interval,
         frame_sampling=frame_sampling,
         safety_interval=safety_interval,
@@ -271,7 +280,9 @@ def _run_single_url(
     frame_sampling="interval",
     safety_interval=60,
     ocr_region=None,
+    parakeet_model=None,
 ):
+    closing_transcriber = parakeet.Parakeet(parakeet_model) if parakeet_model is not None else None
     model = extractor.default_model(provider)
     client = extractor.LLMClient(provider=provider, model=model)
 
@@ -384,6 +395,10 @@ def _run_single_url(
         output_path=run_dir / f"lots_{video_id}.json",
         settlement_prompt_path=PROMPTS_DIR / "settlement.txt",
     )
+    if closing_transcriber is not None:
+        console.print("  Reviewing unresolved close calls with local Parakeet.")
+        lots = closing_transcriber.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume)
+    lots = audit_primary_prices(lots, windows)
     _done(t0)
 
     # ── Stage 7: Extract auction metadata ────────────────────────────────
@@ -489,6 +504,7 @@ def _run_batch(
     safety_interval=60,
     sqlite_db=None,
     ocr_region=None,
+    parakeet_model=None,
 ):
     output_root = Path(output_dir)
     report_dir = _batch_report_dir(output_root, batch_name)
@@ -513,6 +529,7 @@ def _run_batch(
                 transcriber=transcriber,
                 whisper_model=whisper_model,
                 cpp_model=cpp_model,
+                parakeet_model=parakeet_model,
                 screenshot_interval=screenshot_interval,
                 frame_sampling=frame_sampling,
                 safety_interval=safety_interval,
