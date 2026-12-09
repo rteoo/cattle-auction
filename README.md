@@ -108,9 +108,12 @@ An OCR-only ID can be rejected when its source frame lacks a lot-board marker
 and other evidence does not support it. Explicit audio or visual evidence can
 confirm a sale. A board price may still be an open bid.
 
-The extractor reviews uncertain or conflicting outcomes and missing, flagged,
-or statistically unusual prices with nearby transcript and OCR. A revised
-decision must cite a timestamped source line. This review can add LLM calls.
+The extractor reviews each lot near its live board. Explicit late recaps can
+resolve a uniquely identified lot. A closing call remains provisional if the
+same offering continues to receive bids. For boards showing weight, `VALOR KG`,
+and `VALOR @`, both rates must reconcile with the displayed per-head amount.
+Only an independently confirmed sale can use that amount as its hammer price.
+Every settlement cites timestamped evidence. This review can add LLM calls.
 
 Frame indexes record fractional source timestamps. Scene mode also tries to
 retain the outgoing board shortly before a detected change. OCR metadata

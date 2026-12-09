@@ -13,14 +13,18 @@ from pipeline.settlement import _seconds, _source_lines
 _MONEY = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?")
 _PER_HEAD_HEADERS = {"VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA"}
 _ANIMAL = r"bezerr[a0o]s?|garr[0o]tes?|n[0o]vilh[a0o]s?|vacas?|b[0o]is?|t[0o]ur[0o]s?"
-# OCR may join the board's abbreviated qualifier to the category. It stays
-# ambiguous (for example, P. can mean prenhe or parida), but the count is visible.
-_DETAIL_SUFFIX = r"(?:\s*P\.)?(?![^\W\d_])"
+# Compressed OCR joins category, breed and age. Allow a known breed prefix
+# or the ambiguous P. marker where words would normally be separated by a space.
+_JOINED_BREED = r"nel[0o]r(?:e|ad)|gir[0o]land|hers[0o]land|cruzament[0o]|cruzad|mesti[çc]|jersey|angus|brahman|simental|tabapu"
+_DETAIL_SUFFIX = rf"(?:\s*P\.)?(?=$|[\W\d_]|{_JOINED_BREED})"
 _BOARD_DESCRIPTION = re.compile(rf"^(\d{{1,4}})\s*({_ANIMAL}){_DETAIL_SUFFIX}", re.I)
 _INLINE_DESCRIPTION = re.compile(
     rf"^l[0o]te\s*[:#]?\s*(\S+?(?: [a-z])?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}){_DETAIL_SUFFIX}.*)$",
     re.I,
 )
+_CALCULATOR_RATE = re.compile(r"^VALOR\s*(KG|@)\s*:?\s*(.*)$", re.I)
+_CALCULATOR_AMOUNT = re.compile(r"(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d+[,.]\d{2})")
+_BOARD_WEIGHT = re.compile(r"(?<!\d)(\d{2,4})\s*KG\b", re.I)
 _CATEGORIES = {
     "bezerras": "bezerra", "bezerros": "bezerro", "garrotes": "garrote", "novilhas": "novilha",
     "novilhos": "novilho", "vacas": "vaca", "bois": "boi", "touros": "touro",
@@ -98,6 +102,37 @@ def _letters(token: str) -> str:
     return "".join(char for char in plain if char.isalpha())
 
 
+def _calculator_amount(token: str) -> int | None:
+    text = token.removeprefix("R$").strip()
+    return price_to_cents(text) if _CALCULATOR_AMOUNT.fullmatch(text) else None
+
+
+def _calculator_head_price(tokens: list[str], index: int, description: str) -> int | None:
+    """Verify the displayed bid with the board's own weight and both computed rates."""
+    weights = _BOARD_WEIGHT.findall(description)
+    if len(weights) != 1 or index + 1 >= len(tokens):
+        return None
+    weight = int(weights[0])
+    amount_index = index + 2 if tokens[index + 1] == "R$" else index + 1
+    if amount_index >= len(tokens) or not (price := _calculator_amount(tokens[amount_index])):
+        return None
+    rates = defaultdict(set)
+    for i, token in enumerate(tokens):
+        if match := _CALCULATOR_RATE.fullmatch(token):
+            unit, inline = match.groups()
+            displayed = inline or (tokens[i + 1] if i + 1 < len(tokens) else "")
+            if rate := _calculator_amount(displayed):
+                rates[unit.upper()].add(rate)
+    if not weight or len(rates["KG"]) != 1 or len(rates["@"]) != 1:
+        return None
+    kg, arroba = next(iter(rates["KG"])), next(iter(rates["@"]))
+    # This calculator displays 30 kg of live weight per arroba. Both rates
+    # must reconcile to the displayed per-head amount within cent rounding.
+    if 2 * abs(kg * weight - price) <= weight and 2 * abs(arroba * weight - 30 * price) <= weight:
+        return price
+    return None
+
+
 def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | None:
     tokens = [token.strip() for token in text.split("|")]
     headings = {_letters(token) for token in tokens}
@@ -115,15 +150,18 @@ def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | N
             if value:
                 amounts.add(value)
 
-    inline = [match.groups() for token in tokens if (match := _INLINE_DESCRIPTION.fullmatch(token))]
-    inline = [(label, desc) for label, desc in inline if discover or label in labels]
+    inline = [(i, *match.groups()) for i, token in enumerate(tokens)
+              if (match := _INLINE_DESCRIPTION.fullmatch(token)) and (discover or match[1] in labels)]
+    calculator_price = None
     if len(inline) == 1:
-        label, desc = inline[0]
+        index, label, desc = inline[0]
         try:
             normalize_lot_number(label)
         except ValueError:
             return None
         details = _BOARD_DESCRIPTION.match(desc)
+        if not per_head and "VALORKG" in headings:
+            calculator_price = _calculator_head_price(tokens, index, desc)
     else:
         header = next((i for i, token in enumerate(tokens) if token.upper().rstrip(":") == "LOTE"), None)
         if header is None:
@@ -140,7 +178,7 @@ def _board(time: int, text: str, labels, *, discover: bool = False) -> Board | N
     if not amounts and "R$" in tokens:
         amounts = {price_to_cents(token) for token in tokens
                    if token != label and "." in token and _MONEY.fullmatch(token)}
-    price = next(iter(amounts)) if per_head and len(amounts) == 1 else None
+    price = next(iter(amounts)) if per_head and len(amounts) == 1 else calculator_price
     quantity = int(details[1]) if details else None
     # The zero/O correction belongs to the controlled vocabulary, never the printed label.
     word = details[2].casefold().replace("0", "o") if details else None
@@ -169,16 +207,9 @@ def group_offerings(observations: list[Lot], boards: dict[str, list[Board]]) -> 
     by_label = defaultdict(list)
     for lot in observations:
         by_label[lot.lot_number].append(lot)
-    for label, frames in boards.items():
-        if label in by_label:
-            continue
-        details = {(frame.category, frame.quantity) for frame in frames if frame.category and frame.quantity}
-        if len(details) == 1 and len({frame.time for frame in frames}) >= 2:
-            category, quantity = details.pop()
-            by_label[label].append(Lot(lot_number=label, category=category, num_animals=quantity,
-                                       timestamp_start=_time_label(frames[0].time)))
     grouped, assigned_boards = {}, {}
-    for label, lots in by_label.items():
+    for label in dict.fromkeys((*by_label, *boards)):
+        lots = by_label.get(label, [])
         appearances = boards.get(label, [])
         categories = defaultdict(list)
         for board in appearances:
@@ -190,13 +221,21 @@ def group_offerings(observations: list[Lot], boards: dict[str, list[Board]]) -> 
         # to a displayed quantity or every catalogue reappearance as a new offering.
         if not any(a[0].quantity != b[0].quantity
                    for i, a in enumerate(stable) for b in stable[i + 1:]):
-            grouped[label], assigned_boards[label] = lots, appearances
+            if not lots:
+                details = {(frame.category, frame.quantity) for frame in appearances
+                           if frame.category and frame.quantity}
+                if len(details) == 1 and len({frame.time for frame in appearances}) >= 2:
+                    category, quantity = details.pop()
+                    lots = [Lot(lot_number=label, category=category, num_animals=quantity,
+                                timestamp_start=_time_label(appearances[0].time))]
+            if lots:
+                grouped[label], assigned_boards[label] = lots, appearances
             continue
 
         offering_groups = []
         for index, frames in enumerate(stable, 1):
             first = frames[0]
-            seed = Lot(lot_number=label, offering_index=index, category=first.category,
+            seed = Lot(lot_number=label, offering_index=index, category=first.category, num_animals=first.quantity,
                        timestamp_start=_time_label(first.time))
             key = offering_key(seed)
             grouped[key] = [seed]
