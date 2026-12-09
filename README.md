@@ -327,6 +327,19 @@ to run the same extractor and settlement prompts against an installed
 llama.cpp executable and GGUF model. Each replay directory contains its input
 hashes, output lots, elapsed time and recorded token counts.
 
+For the seven-clip pilot, `bench.provider_compare` matches the transcript and
+OCR hashes in `extraction_scores.csv` and replays them through Anthropic or
+Google directly. Set `ANTHROPIC_API_KEY`, `GEMINI_API_KEY_FREE` or
+`GEMINI_API_KEY_PAID` for the selected model. Gemini models use their
+assigned key even if the free project hits its quota. The pilot directory
+must also contain the original `evidence/` and `api_usage.csv`. Keep
+`direct-provider-results/` there across retries so the spending ledger
+retains all outstanding reservations. Use `--help` to see the supported models.
+
+```bash
+uv run --frozen python -m bench.provider_compare PILOT --model claude-haiku-5-5 --model gemini-3.5-flash-lite
+```
+
 ### Cattle categories across auctions
 
 Each lot retains its reported `category` and can carry `raw_category`, the
