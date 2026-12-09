@@ -144,6 +144,31 @@ def test_cli_defaults_to_dense_grid_and_overlay_detection(monkeypatch, tmp_path)
     assert captured["ocr_options"] == {"sale_overlay": True}
 
 
+def test_cli_parakeet_updates_the_final_lots_and_passes_resume_flag(monkeypatch, tmp_path):
+    _install_stubs(monkeypatch, tmp_path, segments=[])
+    model = tmp_path / "local.gguf"
+    model.touch()
+    lot = Lot(lot_number="0210", num_animals=6)
+    monkeypatch.setattr(main.extractor, "extract_lots", lambda *a, **k: [lot])
+    calls = []
+
+    class ClosingTranscriber:
+        def __init__(self, path):
+            assert path == model
+
+        def review(self, audio_path, cache_dir, lots, windows, *, resume):
+            calls.append((audio_path.name, cache_dir.name, lots, resume))
+            return [lot.model_copy(update={"sold": True, "unit_price": 5650, "price_basis": "per_head"})]
+
+    monkeypatch.setattr(main.parakeet, "Parakeet", ClosingTranscriber)
+    result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path),
+                                          "--parakeet-model", str(model), "--no-resume"])
+    assert result.exit_code == 0, result.output
+    assert calls == [("audio.wav", "closing_audio", [lot], False)]
+    recorded = json.loads((tmp_path / "vid" / "result_vid.json").read_text(encoding="utf-8"))
+    assert recorded["lots"][0]["sold"] is True and recorded["lots"][0]["unit_price"] == 5650
+
+
 def test_cost_bills_transcription_when_whisper_actually_ran(monkeypatch, tmp_path):
     _install_stubs(
         monkeypatch, tmp_path,

@@ -133,6 +133,7 @@ uv run --frozen python main.py --batch-file links.txt --batch-name maio-2026 [OP
 | `--transcriber` | `groq` | Transcription backend: `groq`, `mlx`, or `cpp` |
 | `--whisper-model` | `medium` | Model size for `mlx` and `cpp`: `tiny`, `base`, `small`, `medium`, `large-v3` |
 | `--cpp-model` | auto | Path to a ggml model file for whisper.cpp |
+| `--parakeet-model` | off | Optional local Parakeet GGUF for a second pass over unresolved live-board closings |
 | `--frame-sampling` | `evidence` | Combine a fixed grid with candidates for brief green sale stamps. Choose `interval` for the grid alone or `scene` for board-change sampling with a safety grid. |
 | `--screenshot-interval` | `5` | Seconds between frames in `evidence` or `interval` sampling |
 | `--safety-interval` | `5` | Seconds between safety-grid frames in `scene` sampling |
@@ -154,6 +155,9 @@ diagonal confirmation stamps in addition to the five-second OCR grid. OCR
 must read `VENDIDO` and the same frame must carry the lot label, quantity
 and a positive per-head price to confirm a stamped sale. Other layouts use
 timestamped board and audio evidence to confirm settlement.
+
+Use `--parakeet-model /path/to/parakeet.gguf` to recheck unresolved closings
+with a local Parakeet runtime. [Setup, matching rules, and validation](docs/parakeet-closing-review.md)
 
 Use `--frame-sampling scene --ocr-region X Y WIDTH HEIGHT` to monitor a known
 board position in a fast catalogue. Use `--ocr-video-height 720` when small
@@ -185,10 +189,11 @@ Every run writes to `output/<video_id>/`:
 | `transcript_<id>.json` | Timestamped transcript segments |
 | `screenshots_<id>/`, `screenshots_<id>.json` | JPEG frames and their index |
 | `ocr_results_<id>.json` | Screen text per timestamp |
-| `lots_<id>.json` | Extracted lots |
+| `lots_<id>.json` | First-pass lots |
 | `lots_<id>.quality.json` | Window validation statuses and a count of OCR-only lot IDs rejected by the board-marker check |
+| `closing_audio/` | Timestamped, resumable Parakeet clips when `--parakeet-model` is used |
 | `metadata_<id>.json` | Date, city, auctioneer, farm, and auction type |
-| `result_<id>.json` | Final result: metadata, lots, and the run's estimated cost |
+| `result_<id>.json` | Final metadata, lots, optional Parakeet revisions, and estimated cost |
 
 Each lot follows this schema:
 

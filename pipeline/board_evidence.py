@@ -262,6 +262,17 @@ def group_offerings(observations: list[Lot], boards: dict[str, list[Board]]) -> 
     return grouped, assigned_boards
 
 
+def live_frame_owners(boards: dict[str, list[Board]], offering_keys: set[str]) -> dict[int, str]:
+    owners: dict[int, str | None] = {}
+    for key, frames in boards.items():
+        if key not in offering_keys:
+            continue
+        for board in frames:
+            if board.live and owners.setdefault(board.time, key) != key:
+                owners[board.time] = None
+    return {when: owner for when, owner in owners.items() if owner is not None}
+
+
 def _time_label(seconds: int) -> str:
     hours, remaining = divmod(seconds, 3600)
     minutes, secs = divmod(remaining, 60)
