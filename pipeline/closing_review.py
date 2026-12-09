@@ -9,7 +9,7 @@ from collections.abc import Callable
 from models.lot import Lot, price_to_cents
 from pipeline import settlement as sale
 from pipeline.aggregator import Window, _fmt
-from pipeline.board_evidence import collect_boards, group_offerings, live_frame_owners, offering_key
+from pipeline.board_evidence import collect_boards, group_offerings, offering_key
 from pipeline.transcriber import Segment
 
 _BUYER = re.compile(r"\b(?:informa|informe)\s+[oa]\s+comprador(?:a)?\b", re.I)
@@ -18,6 +18,15 @@ _BID_AMOUNT = re.compile(r"\b(?:de (?:lance|oferta)|(?:lance|oferta) (?:de|inici
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
 _AMOUNT_PUNCTUATION = re.compile(r"(?<=\d)[.,](?!\d)")
 _NUMERIC_THOUSANDS = re.compile(r"(?<![\w.,])(\d{1,3})(?:\s+e\s+|[,.]\s*|\s+)(\d{3})(?!\w|[.,]\d)", re.I)
+_MONEY_DIGITS = r"\d+(?:\.\d{3})*(?:,\d{1,2})?(?![\w.,])"
+_HAMMER_AMOUNT = re.compile(
+    rf"(?:\b(?:vendid[oa]|arrematad[oa]|vendi)\s+(?:por|a)\s+(?:R\$\s*)?|R\$\s*)({_MONEY_DIGITS})", re.I,
+)
+_STANDALONE_CLOSE_AMOUNT = re.compile(rf"^\s*({_MONEY_DIGITS})\s*(?:reais)?\s*$", re.I)
+_CONGRATS_AMOUNT = re.compile(
+    r"(?:^\s*|(?<=[,.:;!?])\s+|R\$\s*)(\d+(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:reais)?[,.!]?\s*parab[eé]ns\b",
+    re.I,
+)
 _TERMINAL_LEAD = 24
 _DIRECT_LEAD = 30
 _TERMINAL_TAIL = 15
@@ -35,6 +44,75 @@ def _mentions_closing_price(text: str, cents: int) -> bool:
         if sale._mentions_board_price(digits, cents):
             return True
     return False
+
+
+def _conflicting_amount(speech, close, cents):
+    """A numeric hammer quote in either transcript can veto a board-derived price."""
+    for when, body in speech:
+        if abs(when - close) > _NEARBY_CALL:
+            continue
+        normalized = _NUMERIC_THOUSANDS.sub(r"\1.\2", body)
+        if not (_BID_AMOUNT.search(body) or "?" in body or sale._NONFINAL.search(body)):
+            if any(price_to_cents(amount) != cents for amount in _CONGRATS_AMOUNT.findall(normalized)):
+                return True
+        for sentence in _SENTENCE_BREAK.split(body):
+            if sentence.rstrip().endswith("?") or _BID_AMOUNT.search(sentence) or sale._NONFINAL.search(sentence):
+                continue
+            digits = _NUMERIC_THOUSANDS.sub(r"\1.\2", _AMOUNT_PUNCTUATION.sub(" ", sentence)).strip(" !")
+            amounts = _HAMMER_AMOUNT.findall(digits)
+            if sale._CONGRATULATIONS.search(body) or when == close:
+                if match := _STANDALONE_CLOSE_AMOUNT.fullmatch(digits):
+                    amounts.append(match[1])
+            if amounts and (sale._LOT_TOTAL_BASIS.search(sentence) or re.search(r"por arroba|/@", sentence, re.I)
+                            or any(price_to_cents(amount) != cents for amount in amounts)):
+                return True
+    return False
+
+
+def _withhold_price(lot):
+    return lot.model_copy(update={"unit_price": None, "total_price": None, "price_basis": None,
+                                  "raw_price": None, "price_timestamp": None, "price_needs_review": True})
+
+
+def _board_ownership(lots, windows):
+    boards = collect_boards(windows, {lot.lot_number for lot in lots}, discover=True, read_live_label=True)
+    _, assigned = group_offerings(lots, boards)
+    frame_keys = {frame: key for key, frames in assigned.items() for frame in frames}
+    owners = {}
+    # An unassigned or ambiguous live frame still ends the previous board's ownership.
+    for frames in boards.values():
+        for frame in frames:
+            key = frame_keys.get(frame)
+            if frame.live and owners.setdefault(frame.time, key) != key:
+                owners[frame.time] = None
+    return assigned, owners
+
+
+def audit_primary_prices(lots: list[Lot], windows: list[Window]) -> list[Lot]:
+    """Recheck board-backed prices, including confirmed sales from a saved first pass."""
+    candidates = [lot for lot in lots if lot.sold is True and lot.price_basis == "per_head"
+                  and lot.unit_price is not None and lot.price_timestamp and lot.sale_timestamp]
+    if not candidates:
+        return lots
+    assigned, owners = _board_ownership(lots, windows)
+    sources = sale._source_lines(windows)
+    times = sorted(owners)
+    disputed = set()
+    for lot in candidates:
+        key = offering_key(lot)
+        close, price_at = sale._seconds(lot.sale_timestamp), sale._seconds(lot.price_timestamp)
+        cents = price_to_cents(lot.unit_price)
+        if close is None or price_at is None or _board_prices(assigned.get(key, ()), owners, key).get(price_at) != cents:
+            continue
+        speech = []
+        for when in range(max(0, close - _NEARBY_CALL), close + _NEARBY_CALL + 1):
+            i = bisect_right(times, when) - 1
+            if i >= 0 and owners[times[i]] == key and when - times[i] <= sale._BOARD_GAP:
+                speech.extend((when, body) for kind, body in sources.get(_fmt(when), ())
+                              if kind == "ÁUDIO" and sale._recap_labels(body) <= {lot.lot_number})
+        if _conflicting_amount(speech, close, cents):
+            disputed.add(key)
+    return [_withhold_price(lot) if offering_key(lot) in disputed else lot for lot in lots]
 
 
 def _clip_ranges(periods: list[tuple[int, int]], duration: float) -> list[tuple[int, int]]:
@@ -144,17 +222,25 @@ def _board_prices(frames, owners, key):
 def _secondary_revisions(lots, periods, boards, owners, primary, alternate):
     times = sorted(owners)
     recaps = sale._explicit_recaps(alternate, lots)
+    primary_recaps = sale._explicit_recaps(primary, lots)
     all_audio = _audio_lines(alternate), _audio_lines(primary)
+    advances = [(t, {m[1] for m in sale._NAMED_RECAP.finditer(body)})
+                for stream in all_audio for t, body in stream if sale._ADVANCE.search(body)]
     revisions = {}
     for key, spans in periods.items():
         lot = lots[key]
-        primary_lines, _ = sale._scoped_evidence(key, lot.lot_number, primary, primary, spans, {}, owners, times)
+        primary_lines, _ = sale._scoped_evidence(key, lot.lot_number, primary, primary, spans,
+                                                 primary_recaps.get(key, {}), owners, times)
         primary_audio = _audio_lines(primary_lines)
         recap_lines = recaps.get(key, {})
         scoped, linked = sale._scoped_evidence(key, lot.lot_number, alternate, alternate, spans, recap_lines, owners, times)
         prices = _board_prices(boards[key], owners, key)
+        # The announcer can advance while the old board is still on air.
+        limits = [(first, last, min((t for t, labels in advances
+                                     if first <= t <= last + _TERMINAL_TAIL and lot.lot_number not in labels),
+                                    default=math.inf)) for first, last in spans]
         linked = {t for t in linked if any(max(first, last - _DIRECT_LEAD) <= sale._seconds(t) <= last + _TERMINAL_TAIL
-                                          for first, last in spans)}
+                                          and sale._seconds(t) < advance for first, last, advance in limits)}
         evidence = sale._OfferingEvidence(scoped, linked, recap_lines, spans, prices)
         direct, repeated, _ = sale._direct_review(lot, evidence, (-math.inf, math.inf), allow_congratulations=False)
         if repeated:
@@ -167,8 +253,7 @@ def _secondary_revisions(lots, periods, boards, owners, primary, alternate):
             continue
         contextual = _terminal_confirmation(lot, evidence, primary_audio, all_audio, times)
         if contextual is not None:
-            revisions[key] = contextual
-            continue
+            direct = contextual
         if direct is None:
             continue
         close = sale._seconds(direct.sale_timestamp)
@@ -180,6 +265,10 @@ def _secondary_revisions(lots, periods, boards, owners, primary, alternate):
             first, last = closing_spans[0]
             close_prices = {t: price for t, price in prices.items() if first <= t <= last}
             direct = sale._fill_confirmed_board_price(direct, close_prices, scoped)
+        if direct.unit_price is not None and _conflicting_amount(
+            [*primary_audio, *_audio_lines(scoped)], close, price_to_cents(direct.unit_price),
+        ):
+            direct = _withhold_price(direct)
         revisions[key] = direct
     return revisions
 
@@ -190,12 +279,10 @@ def review_closings(lots: list[Lot], windows: list[Window], transcribe: Callable
     by_key = {offering_key(lot): lot for lot in lots}
     if all(lot.sold is not None for lot in lots):
         return lots
-    boards = collect_boards(windows, {lot.lot_number for lot in lots}, discover=True)
-    _, assigned = group_offerings(lots, boards)
-    owners = live_frame_owners(assigned, set(by_key))
+    assigned, owners = _board_ownership(lots, windows)
     # ceiling: two sustained displays per offering bound replay time when a lot repeatedly returns.
     periods = {key: sorted(spans, key=lambda p: (p[1] - p[0], p[1]), reverse=True)[:2]
-               for key, spans in sale._live_periods(owners).items() if by_key[key].sold is None}
+               for key, spans in sale._live_periods(owners).items() if key in by_key and by_key[key].sold is None}
     if not periods:
         return lots
     alternate = defaultdict(list)
@@ -206,6 +293,7 @@ def review_closings(lots: list[Lot], windows: list[Window], transcribe: Callable
                 alternate[_fmt(int(segment.start))].append(("ÁUDIO", text))
     revisions = _secondary_revisions(by_key, periods, assigned, owners, sale._source_lines(windows), alternate)
     claim_counts = Counter(revision.sale_timestamp for revision in revisions.values())
+    claim_counts.update(lot.sale_timestamp for lot in lots if lot.sold is not None and lot.sale_timestamp)
     result = []
     for original in lots:
         updated = revisions.get(offering_key(original))

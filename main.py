@@ -18,6 +18,7 @@ from models.lot import AuctionResult
 from pipeline import aggregator, costs, downloader, extractor, history, ocr, parakeet, screenshotter
 from pipeline import transcriber as transcriber_mod
 from pipeline.checkpoint import write_json
+from pipeline.closing_review import audit_primary_prices
 from pipeline.transcript_quality import check_transcript
 
 console = Console()
@@ -397,6 +398,7 @@ def _run_single_url(
     if closing_transcriber is not None:
         console.print("  Reviewing unresolved close calls with local Parakeet.")
         lots = closing_transcriber.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume)
+    lots = audit_primary_prices(lots, windows)
     _done(t0)
 
     # ── Stage 7: Extract auction metadata ────────────────────────────────

@@ -41,6 +41,48 @@ respectively, for the closing stage. Additional API spend was US$0. The score
 covers the reviewed subset of each broadcast. The Minas Gerais replay also
 informed the matching changes.
 
+## Price discrepancies and coverage
+
+| Auction | Reviewed prices | Exact per head | Sale missed | Sale found, price missing | Different amount |
+|---|---:|---:|---:|---:|---:|
+| Uberlândia, MG | 44 | 26 | 12 | 6 | 0 |
+| Quirinópolis, GO | 33 | 33 | 0 | 0 | 0 |
+
+In Minas Gerais, 10 of the 12 missed sales already had a live board with
+the reviewed amount within 45 seconds of closing. Lot 200 displayed
+R$2,050 within one second of the reviewed close, but the workflow lacked
+a confirmed sale for that offering. Lot 23 had a confirmed sale and two
+frames with the reviewed R$4,250. The nearest was 37 seconds from the
+reviewed close, leaving the board price too old to accept on its own.
+
+Lot 208 shows why a stable display alone can give the wrong impression.
+Four frames from 01:26:35 to 01:26:50 show R$5,200 per head. Near
+01:26:40 Groq transcribed 5,250, and a separate Parakeet clip also gives
+5,250 before the congratulations. The reference leaves the hammer price
+open. The final output retains the sale, clears the unit and total prices,
+and sets `price_needs_review`. This example is outside the 44 known
+prices. [Uberlândia closing call](https://www.youtube.com/watch?v=mzGNBIm7doE&t=5195s)
+
+In Goiás, lot 22 had a same-frame sale stamp at 02:13:43 showing nine head
+at R$3,510 each. The auctioneer also spoke the lot number before
+congratulating the buyer. The price audit distinguishes a closing amount
+from a spoken lot number. [Quirinópolis closing board](https://www.youtube.com/watch?v=px77jPN9-_k&t=8023s)
+
+The CLI checks saved first-pass prices against the primary transcript even
+when Parakeet is disabled. When the local pass is enabled, a next-lot call
+or an independently recognized live board can end the prior offering's
+ownership. A uniquely named no-sale recap in the other transcript can
+block a contradictory sale after the board switches. A closing already
+claimed by another confirmed offering cannot settle a second lot.
+
+To audit another auction, pair each reviewed close to its exact offering,
+compare amounts in cents on the same price basis, and count missing amounts
+in the denominator. For a discrepancy, inspect the preceding and following
+boards for a switch, the closing call in each available transcript, and any
+same-frame sale stamp. Record a conflict separately when the sources cannot
+establish the hammer price. Keep cases with no independently known price
+outside the exact-price score.
+
 ## How the workflow matches a closing
 
 1. Run the primary transcript, OCR and lot extraction. Use the exact printed

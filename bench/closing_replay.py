@@ -9,6 +9,7 @@ from pathlib import Path
 from models.lot import Lot
 from pipeline.aggregator import aggregate
 from pipeline.checkpoint import write_json
+from pipeline.closing_review import audit_primary_prices
 from pipeline.parakeet import Parakeet
 from pipeline.transcriber import _read_transcript
 from pipeline.transcript_quality import check_transcript
@@ -40,6 +41,7 @@ def main(argv=None):
 
     started = time.perf_counter()
     revised = Parakeet(args.model).review(args.audio, args.output_dir / "closing_audio", original, windows)
+    revised = audit_primary_prices(revised, windows)
     output.parent.mkdir(parents=True, exist_ok=True)
     write_json(output, [lot.model_dump() for lot in revised])
     updates = [(a, b) for a, b in zip(original, revised, strict=True) if a.sold is None and b.sold is not None]
