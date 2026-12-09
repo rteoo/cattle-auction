@@ -2,7 +2,14 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
+
+from models.cattle_classification import (
+    CattleCategory,
+    MarketCategory,
+    classify_cattle,
+    finished_market_category,
+)
 
 
 _CATEGORY_PLURAL_MAP = {
@@ -63,7 +70,7 @@ def coerce_price_value(value: object) -> float | None:
         raise ValueError("BRL amount cannot be represented") from exc
 
 
-_LOT_LABEL = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*\Z")
+_LOT_LABEL = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*(?: [A-Za-z])?\Z")
 
 
 def normalize_lot_number(value: object) -> str:
@@ -86,6 +93,7 @@ class Lot(BaseModel):
     lot_number: str
     sex: str | None = None  # macho, fêmea, misto
     category: str | None = None
+    raw_category: str | None = None  # wording copied from an auction evidence line
     num_animals: int | None = Field(default=None, gt=0)
     age_months: int | None = None
     breed: str | None = None
@@ -99,6 +107,18 @@ class Lot(BaseModel):
     price_basis: Literal["per_head", "per_arroba", "lot_total", "unknown"] | None = None
     price_needs_review: bool = False
     price_timestamp: str | None = None  # position of the quote or confirmed hammer price
+
+    @computed_field
+    @property
+    def standard_category(self) -> CattleCategory | None:
+        """Auction reporting category derived from the recorded description and sex."""
+        return classify_cattle(self.raw_category or self.category, self.sex)
+
+    @computed_field
+    @property
+    def market_category(self) -> MarketCategory | None:
+        """Finished cattle category, independent of price comparability."""
+        return finished_market_category(self.standard_category)
 
     @field_validator("lot_number", mode="before")
     @classmethod

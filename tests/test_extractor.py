@@ -519,6 +519,23 @@ def _make_window(start: int = 0, end: int = 600, text: str = "dummy evidence") -
                   combined_text=text)
 
 
+def test_invalid_id_retries_once_and_preserves_spaced_board_suffix(tmp_path):
+    from pipeline.extractor import extract_lots
+
+    replies = iter(['[{"lot_number":"unknown"}]',
+                    '[{"lot_number":"306 X","category":"novilha","raw_category":"n0vilhas"}]'])
+    client = _MockClient("")
+    client.complete = lambda *args: next(replies)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    output = tmp_path / "lots.json"
+    window = _make_window(text="[00:00:05] TELA: LOTE 306 X - 3 N0VILHAS")
+    result = extract_lots([window], client, prompt, output)
+    assert [(lot.lot_number, lot.raw_category) for lot in result] == [("306 X", "N0VILHAS")]
+    quality = json.loads(output.with_suffix(".quality.json").read_text(encoding="utf-8"))
+    assert quality["windows"][0]["retried_invalid_id"]
+
+
 def _flagged_lot(**kwargs):
     """Build a lot that's been flagged (has a timestamp so verification can run)."""
     base = dict(lot_number=10, sex="macho", category="bezerro", num_animals=10,

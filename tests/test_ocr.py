@@ -3,6 +3,9 @@ import os
 import sys
 import types
 
+import numpy as np
+import pytest
+
 from pipeline import ocr
 from pipeline.screenshotter import Screenshot
 
@@ -102,3 +105,85 @@ def test_corrupt_ocr_checkpoint_is_recomputed(monkeypatch, tmp_path):
 
     assert ocr.run_ocr([shot], output) == {"00:00:00": ["LOTE 1"]}
     assert len(reader.calls) == 2
+
+
+class _RegionReader:
+    def __init__(self, detections):
+        self.detections = detections
+        self.text_det = types.SimpleNamespace(limit_side_len=736)
+        self.calls = []
+
+    def load_img(self, path):
+        return np.zeros((80, 100, 3), dtype=np.uint8)
+
+    def __call__(self, image):
+        self.calls.append(image.shape)
+        return self.detections, None
+
+
+def test_board_region_scales_and_remaps_boxes_and_invalidates_cache(monkeypatch, tmp_path):
+    image = tmp_path / "frame.jpg"
+    image.write_bytes(b"frame")
+    shot = Screenshot(0, "00:00:00", image)
+    output = tmp_path / "ocr.json"
+    default = _Reader()
+    box = [[2, 4], [6, 4], [6, 8], [2, 8]]
+    cropped = _RegionReader([[box, "LOTE:", 0.9], [box, "04A", 0.9], [box, "incerto", 0.1]])
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.SimpleNamespace(
+        RapidOCR=lambda **kwargs: cropped if kwargs else default,
+    ))
+
+    assert ocr.run_ocr([shot], output) == {"00:00:00": ["LOTE 1"]}
+    assert ocr.run_ocr([shot], output) == {"00:00:00": ["LOTE 1"]}
+    assert default.calls == [str(image)]
+
+    region = (10, 20, 40, 30)
+    assert ocr.run_ocr([shot], output, region=region) == {"00:00:00": ["LOTE:", "04A"]}
+    assert ocr.run_ocr([shot], output, region=region) == {"00:00:00": ["LOTE:", "04A"]}
+    assert cropped.calls == [(60, 80, 3)]
+    assert cropped.text_det.limit_side_len == 384
+    metadata = json.loads(output.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert metadata["provenance"]["preparation"]["method"] == "board_region"
+    assert metadata["provenance"]["preparation"]["region"] == [10, 20, 40, 30]
+    assert metadata["frames"][0]["method"] == "board_region"
+    assert metadata["frames"][0]["detections"][2] == {
+        "box": [[11, 22], [13, 22], [13, 24], [11, 24]],
+        "text": "incerto",
+        "confidence": 0.1,
+        "included": False,
+    }
+
+    ocr.run_ocr([shot], output, region=(10, 20, 50, 30))
+    assert cropped.calls == [(60, 80, 3), (60, 100, 3)]
+    ocr.run_ocr([shot], output)
+    assert default.calls == [str(image), str(image)]
+
+
+@pytest.mark.parametrize(("region", "detections", "crop_calls"), [
+    ((90, 20, 20, 20), [[None, "LOTE 12", 0.9]], 0),
+    ((10, 20, 40, 1), [[None, "LOTE 12", 0.9]], 0),
+    ((10, 20, 40, 30), [[None, "COMEÇAREMOS ÀS 20:00", 0.9]], 1),
+    ((10, 20, 40, 30), [[None, "LOTE", 0.1], [None, "32", 0.9]], 1),
+    ((10, 20, 40, 30), [[None, "LOTE", 0.9]], 1),
+])
+def test_board_region_uses_full_frame_without_usable_lot(monkeypatch, tmp_path, region, detections, crop_calls):
+    image = tmp_path / "frame.jpg"
+    image.write_bytes(b"frame")
+    shot = Screenshot(0, "00:00:00", image)
+    output = tmp_path / "ocr.json"
+    default = _Reader()
+    cropped = _RegionReader(detections)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.SimpleNamespace(
+        RapidOCR=lambda **kwargs: cropped if kwargs else default,
+    ))
+
+    assert ocr.run_ocr([shot], output, region=region) == {"00:00:00": ["LOTE 1"]}
+    assert default.calls == [str(image)]
+    assert len(cropped.calls) == crop_calls
+    metadata = json.loads(output.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert metadata["frames"][0]["method"] == "full_frame"
+
+
+def test_ocr_region_rejects_invalid_dimensions(tmp_path):
+    with pytest.raises(ValueError, match="nonnegative x/y and positive width/height"):
+        ocr.run_ocr([], tmp_path / "ocr.json", region=(0, 0, 0, 12))

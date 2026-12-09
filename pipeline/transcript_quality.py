@@ -68,6 +68,12 @@ def check_transcript(segments: list[Segment], *, audio_duration: float | None = 
     if not kept:
         return TranscriptQuality(segments=[], status="empty")
 
+    # Whisper sometimes repeats only a greeting/music label at each 30-second
+    # decoding boundary during the broadcast's music or waiting slate.
+    if (len(kept) >= 3 and all(_normalize_text(s.text) in {"e ai", "musica"} for s in kept)
+            and all(29 <= b.start - a.start <= 31 for a, b in zip(kept, kept[1:]))):
+        return TranscriptQuality([], "empty", "Only repeated music or greeting cues.", len(non_blank))
+
     kept, loop_dropped = _collapse_repetition_loops(kept)
 
     warnings = []

@@ -1,23 +1,56 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 
+from pipeline.board_evidence import _ID_TOKEN, _LOT_FIELD, _LOT_MARKER
 from pipeline.checkpoint import write_json
 from pipeline.screenshotter import Screenshot
+
+_REGION_SCALE = 2
+_REGION_MAX_SIDE = 2000
+_REGION_MIN_SIDE = 30
+_REGION_MAX_VERTICAL_RATIO = 8
+_REGION_DETECTOR_MIN_SIDE = 384
 
 
 def run_ocr(
     screenshots: list[Screenshot],
     output_path: Path,
     confidence_threshold: float = 0.4,
+    *,
+    region: tuple[int, int, int, int] | None = None,
 ) -> dict[str, list[str]]:
     """
     Run RapidOCR on all screenshots. Returns dict mapping timestamp_str → [text lines].
     Saves/loads ocr_results.json for checkpointing.
+
+    An optional board rectangle uses source-image coordinates (x, y, width, height).
+    Frames without readable lot evidence in the rectangle use full-frame OCR.
     """
+    preparation = None
+    if region is not None:
+        if (len(region) != 4 or any(type(value) is not int for value in region)
+                or min(region[:2]) < 0 or min(region[2:]) <= 0):
+            raise ValueError("OCR region requires nonnegative x/y and positive width/height in source pixels.")
+        preparation = {
+            "method": "board_region",
+            "region": list(region),
+            "scale": _REGION_SCALE,
+            "interpolation": "lanczos4",
+            "max_side": _REGION_MAX_SIDE,
+            "min_side": _REGION_MIN_SIDE,
+            "max_vertical_ratio": _REGION_MAX_VERTICAL_RATIO,
+            "detector_min_side": _REGION_DETECTOR_MIN_SIDE,
+            "intra_op_num_threads": min(2, os.cpu_count() or 1),
+            "inter_op_num_threads": 1,
+            "fallback": "full_frame_without_numbered_lot_evidence",
+        }
     provenance = _ocr_provenance(screenshots, confidence_threshold)
+    if preparation is not None:
+        provenance["preparation"] = preparation
     if _valid_checkpoint(output_path):
         metadata_path = _provenance_path(output_path)
         cached_provenance = _load_provenance(metadata_path)
@@ -34,7 +67,18 @@ def run_ocr(
     from rapidocr_onnxruntime import RapidOCR
 
     print("  Loading RapidOCR...")
-    reader = RapidOCR()
+    reader = None
+    region_reader = None
+    if preparation is not None:
+        region_reader = RapidOCR(
+            intra_op_num_threads=preparation["intra_op_num_threads"],
+            inter_op_num_threads=preparation["inter_op_num_threads"],
+        )
+        # RapidOCR 1.4.4's constructor drops the detector-side length keyword.
+        # ceiling: its default 736px short-side resize allocates large tensors on wide boards.
+        region_reader.text_det.limit_side_len = _REGION_DETECTOR_MIN_SIDE
+    else:
+        reader = RapidOCR()
 
     frames = []
     total = len(screenshots)
@@ -53,8 +97,19 @@ def run_ocr(
             progress.update(task, advance=1, ts=shot.timestamp_str)
 
             exists = shot.path.is_file()
-            raw, _ = reader(str(shot.path)) if exists else (None, None)
-            frames.append({
+            raw = None
+            method = "missing"
+            if exists:
+                if region_reader is not None and region is not None:
+                    raw = _recognize_region(region_reader, shot.path, region, confidence_threshold)
+                if raw is None:
+                    if reader is None:
+                        reader = RapidOCR()
+                    raw, _ = reader(str(shot.path))
+                    method = "full_frame"
+                else:
+                    method = "board_region"
+            frame = {
                 "path": str(shot.path),
                 "seconds": shot.seconds,
                 "timestamp": shot.timestamp_str,
@@ -68,12 +123,61 @@ def run_ocr(
                     }
                     for box, text, confidence in raw or []
                 ],
-            })
+            }
+            if preparation is not None:
+                frame["method"] = method
+            frames.append(frame)
 
     results = _project_text(frames)
     write_json(output_path, results)
     write_json(_provenance_path(output_path), {"provenance": provenance, "frames": frames})
     return results
+
+
+def _recognize_region(reader, path: Path, region: tuple[int, int, int, int], threshold: float) -> list | None:
+    import cv2
+
+    image = reader.load_img(str(path))
+    image_height, image_width = image.shape[:2]
+    x, y, width, height = region
+    if x + width > image_width or y + height > image_height:
+        return None
+
+    scale = min(_REGION_SCALE, _REGION_MAX_SIDE / max(width, height))
+    scaled_width = max(1, round(width * scale))
+    scaled_height = max(1, round(height * scale))
+    # RapidOCR adds padding to wide inputs only. Avoid its unbounded short-side
+    # upscaling on tiny strips and extremely tall rectangles.
+    if min(scaled_width, scaled_height) < _REGION_MIN_SIDE or scaled_height > _REGION_MAX_VERTICAL_RATIO * scaled_width:
+        return None
+    cropped = image[y:y + height, x:x + width]
+    resized = cv2.resize(cropped, (scaled_width, scaled_height), interpolation=cv2.INTER_LANCZOS4)
+    raw, _ = reader(resized)
+    if not _has_numbered_lot(raw or [], threshold):
+        return None
+
+    return [
+        (
+            [[x + column * width / scaled_width, y + row * height / scaled_height] for column, row in box]
+            if box is not None else None,
+            text,
+            confidence,
+        )
+        for box, text, confidence in raw
+    ]
+
+
+def _has_numbered_lot(raw: list, threshold: float) -> bool:
+    texts = [text.strip() for _, text, confidence in raw if confidence >= threshold]
+    inline_labels = (label for text in texts for label in _LOT_FIELD.findall(text))
+    if any(any(char.isdecimal() for char in label) for label in inline_labels):
+        return True
+
+    # Many boards put the LOTE header and the label in different OCR boxes.
+    return (
+        any(_LOT_MARKER.fullmatch(text.rstrip(":# ")) for text in texts)
+        and any(_ID_TOKEN.fullmatch(text) and any(char.isdecimal() for char in text) for text in texts)
+    )
 
 
 def _project_text(frames: list | None) -> dict[str, list[str]] | None:

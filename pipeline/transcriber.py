@@ -365,11 +365,11 @@ def _load_chunk_result(path: Path, key: dict) -> list[Segment] | None:
         return None
 
 
-def _groq_call(client, audio_path: Path, offset: float) -> list[Segment]:
+def _groq_call(client, audio_path: Path, offset: float, *, model: str = _GROQ_MODEL) -> list[Segment]:
     with open(audio_path, "rb") as f:
         response = client.audio.transcriptions.create(
             file=(audio_path.name, f.read()),
-            model=_GROQ_MODEL,
+            model=model,
             language="pt",
             response_format="verbose_json",
             timestamp_granularities=["segment"],

@@ -79,6 +79,50 @@ def test_settlement_recovers_adjacent_closing_and_recomputes_total(tmp_path):
     assert (lot.unit_price, lot.total_price, lot.price_needs_review) == (2700, 8100, False)
 
 
+def test_bid_board_timestamp_without_a_closing_call_stays_unknown(tmp_path):
+    class Client:
+        def complete(self, system, user):
+            if system == "extract":
+                return json.dumps([{"lot_number": "104", "sold": True, "unit_price": 4000,
+                                    "num_animals": 4, "sale_timestamp": "00:01:25"}])
+            return json.dumps({"outcomes": [{"lot_number": "104", "sold": True,
+                                             "sale_timestamp": "00:01:25", "sale_quote": "R$ 4.000"}]})
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    window = Window(0, 600, "first", "[00:01:25] TELA: LOTE | 104 | VALOR POR ANIMAL | R$ 4.000")
+    lot, = extract_lots([window], Client(), prompt, tmp_path / "lots.json", settlement_prompt_path=review)
+    assert (lot.sold, lot.unit_price, lot.total_price) == (None, None, None)
+
+
+def test_spoken_bid_or_future_sale_is_not_an_accepted_hammer_price():
+    lot = Lot(lot_number="104")
+    text = "Vou vender, quatro mil de lance, uma, duas, vendendo!"
+    source = {"00:01:52": [("ÁUDIO", text)]}
+    answer = {"sold": True, "sale_timestamp": "00:01:52", "sale_quote": text}
+    assert _review_update(lot, answer, source, (0, 5000)) is None
+    source["00:01:52"] = [("ÁUDIO", "Ninguém comprou o lote.")]
+    assert _review_update(lot, {**answer, "sale_quote": "comprou"}, source, (0, 5000)) is None
+
+
+def test_reviewed_sale_without_price_citation_drops_original_bid():
+    lot = Lot(lot_number="104", sold=True, unit_price=4000)
+    source = {"00:01:52": [("ÁUDIO", "Comprou o lote 104.")]}
+    answer = {"sold": True, "sale_timestamp": "00:01:52", "sale_quote": "Comprou o lote"}
+    reviewed = _review_update(lot, answer, source, (0, 5000))
+    assert reviewed.sold and reviewed.unit_price is None and reviewed.price_needs_review
+
+
+@pytest.mark.parametrize(("text", "sold"), [
+    ("Ficou pra próxima.", True), ("O vendedor recusou o primeiro lance.", False),
+])
+def test_ambiguous_closing_or_refused_bid_cannot_confirm_outcome(text, sold):
+    source = {"00:00:05": [("ÁUDIO", text)]}
+    answer = {"sold": sold, "sale_timestamp": "00:00:05", "sale_quote": text}
+    assert _review_update(Lot(lot_number="1"), answer, source, (0, 5000)) is None
+
+
 def test_sale_review_resume_reuses_finished_batches(tmp_path):
     from pipeline.settlement import reconcile_settlements
 

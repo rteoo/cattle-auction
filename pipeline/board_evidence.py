@@ -25,7 +25,7 @@ _MALE = {"bezerro", "garrote", "novilho", "boi", "touro"}
 _LOT_MARKER = re.compile(r"(?<!\w)(?i:lote|lot)(?![^\W\d_])")
 _LOT_FIELD = re.compile(
     rf"{_LOT_MARKER.pattern}(?:\s+(?i:n)[º°.])?\s*[:#]?\s*"
-    r"([A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*)(?![\w/-])"
+    r"([A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*(?: [A-Za-z](?=\s*(?:[-|]|$)))?)(?![\w/-])"
 )
 _ID_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
 _SPOKEN_NUMBER = re.compile(

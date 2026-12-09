@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -132,6 +133,9 @@ def download_audio(url: str, output_dir: Path, video_id: str) -> Path:
     video_id = _validate_path_video_id(video_id)
     audio_path = output_dir / f"audio_{video_id}.wav"
     source_path = _find_audio_source(output_dir, video_id)
+    if source_path is None:
+        source_path = next((path for height in (480, 720)
+                            if _has_content(path := _archive_path(output_dir, video_id, height))), None)
 
     if source_path is None:
         subprocess.run(
@@ -188,6 +192,9 @@ def download_ocr_video(
     if height not in (480, 720):
         raise ValueError("OCR video height must be 480 or 720.")
 
+    archive = _archive_path(output_dir, video_id, height)
+    if _has_content(archive):
+        return archive
     video_path = output_dir / f"video_ocr_{video_id}_{height}p.mp4"
     if _has_content(video_path):
         print(f"  OCR video already exists, skipping download.")
@@ -217,6 +224,34 @@ def download_ocr_video(
     if not _has_content(video_path):
         raise FileNotFoundError(f"Could not find downloaded OCR video for {video_id}")
     return video_path
+
+
+def _archive_path(directory: Path, video_id: str, height: int) -> Path:
+    return directory / f"auction_{video_id}_{height}p.mkv"
+
+
+def download_archive(url: str, directory: Path, video_id: str, height: int) -> Path:
+    """Save a complete playable broadcast before running any inference."""
+    _validate_path_video_id(video_id)
+    if height not in (480, 720):
+        raise ValueError("Archive height must be 480 or 720.")
+    target = _archive_path(directory, video_id, height)
+    if _has_content(target):
+        return target
+    # Publish after muxing completes. Partial tracks must never become OCR inputs.
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        template = Path(scratch) / "broadcast.%(ext)s"
+        subprocess.run([
+            *yt_dlp_command(), "--no-playlist", "--match-filter", "!is_live & live_status!=?is_upcoming",
+            "-f", f"bv[height<={height}]+ba/b[height<={height}]",
+            "--merge-output-format", "mkv", "--remux-video", "mkv",
+            "-o", str(template), "--", url,
+        ], check=True)
+        media = template.with_suffix(".mkv")
+        if not _has_content(media):
+            raise ValueError(f"No complete broadcast was downloaded for {video_id}")
+        media.replace(target)
+    return target
 
 
 def download(
