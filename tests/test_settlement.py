@@ -161,3 +161,122 @@ def test_sale_review_resume_reuses_finished_batches(tmp_path):
     revised = reconcile_settlements(lots, windows, second, "review", (0, 5000), path, {"v": 1}, set())
     assert second.calls == ["37B"]
     assert {label: lot.sold for label, lot in revised.items()} == {"19": False, "37B": False}
+
+
+def test_stamped_board_recovers_actual_price_and_final_quantity(tmp_path):
+    class Client:
+        def complete(self, system, user):
+            assert system == "extract"
+            return json.dumps([{"lot_number": "104", "sold": True, "unit_price": 4000,
+                                "num_animals": 12, "timestamp_start": "00:15:10"}])
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    evidence = "\n".join([
+        "[00:15:10] TELA: LOTE | VALORPORANIMAL | 104 | R$ 0 | 04 NOVILHAS",
+        "[00:16:12] ÁUDIO: Quatro mil de lance, vou vender.",
+        "[00:17:39] TELA: VENDIDO | LOTE | VALORPORANIMAL | 104 | R$ | 3.600 | 04 NOVILHAS",
+    ])
+    lot, = extract_lots([Window(540, 1140, "test", evidence)], Client(), prompt, tmp_path / "lots.json",
+                        settlement_prompt_path=review)
+    assert (lot.sold, lot.bid_received, lot.num_animals) == (True, True, 4)
+    assert (lot.unit_price, lot.total_price, lot.sale_timestamp) == (3600, 14400, "00:17:39")
+
+
+def test_reused_live_label_keeps_two_offerings_and_scopes_their_closures(tmp_path):
+    class Client:
+        def complete(self, system, user):
+            if system == "extract":
+                # The first pass consolidated the displayed label.
+                return '[{"lot_number":"60","num_animals":8,"timestamp_start":"00:01:00"}]'
+            return json.dumps({"outcomes": [
+                {"lot_number": "60", "offering_index": 1, "sold": False,
+                 "sale_timestamp": "00:01:09", "sale_quote": "encerrou sem lance"},
+                {"lot_number": "60", "offering_index": 2, "sold": False,
+                 "sale_timestamp": "00:01:09", "sale_quote": "encerrou sem lance"},
+            ]})
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    evidence = "\n".join([
+        "[00:01:00] TELA: LOTE 60 - 8 N0VILHAS NEL0RE 24M - 399KG | VALOR KG",
+        "[00:01:05] TELA: LOTE 60 - 8 N0VILHAS NEL0RE 24M - 399KG | VALOR KG",
+        "[00:01:09] ÁUDIO: Lote 60 encerrou sem lance.",
+        "[00:04:00] TELA: LOTE 60 - 1 B0I CRUZAMENT0 36M - 654KG | VALOR KG",
+        "[00:04:05] TELA: LOTE 60 - 1 B0I CRUZAMENT0 36M - 654KG | VALOR KG",
+    ])
+    lots = extract_lots([Window(0, 600, "test", evidence)], Client(), prompt, tmp_path / "lots.json",
+                        settlement_prompt_path=review)
+    assert [(lot.lot_number, lot.offering_index, lot.category, lot.num_animals, lot.sold, lot.bid_received)
+            for lot in lots] == [("60", 1, "novilha", 8, False, False), ("60", 2, "boi", 1, None, None)]
+    assert all(lot.unit_price is None and lot.total_price is None for lot in lots)
+
+
+@pytest.mark.parametrize(("quote", "bid_quote", "bid_received"), [
+    ("lote retirado", None, None),
+    ("lote retirado", "Recebi um lance", True),
+    ("lote retirado sem oferta", None, False),
+])
+def test_unsold_outcomes_keep_bid_evidence_but_never_publish_an_offer_price(quote, bid_quote, bid_received):
+    lot = Lot(lot_number="20", timestamp_start="00:00:10", sold=False, unit_price=2700, raw_price="2.700")
+    sources = {
+        "00:00:12": [("ÁUDIO", "Recebi um lance de 2.700.")],
+        "00:00:39": [("ÁUDIO", quote)],
+    }
+    revised = _review_update(lot, {
+        "sold": False, "sale_timestamp": "00:00:39", "sale_quote": quote,
+        "bid_timestamp": "00:00:12", "bid_quote": bid_quote,
+    }, sources, (0, 5000))
+    assert (revised.sold, revised.bid_received, revised.unit_price, revised.raw_price) == (
+        False, bid_received, None, None,
+    )
+
+
+def test_orphan_stamp_does_not_confirm_the_next_zero_price_board():
+    sources = {"00:00:21": [("TELA", "VENDIDO | LOTE | 113 | VALOR POR ANIMAL | R$ 0 | 01 GARROTE")]}
+    answer = {"sold": True, "sale_timestamp": "00:00:21", "sale_quote": "VENDIDO"}
+    assert _review_update(Lot(lot_number="113"), answer, sources, (0, 5000)) is None
+
+
+def test_final_lot_total_keeps_its_basis_and_drops_an_earlier_offer():
+    lot = Lot(lot_number="20", num_animals=4, timestamp_start="00:00:10", unit_price=3000)
+    sources = {
+        "00:00:15": [("TELA", "LOTE | 20 | VALOR POR ANIMAL | R$ 3.000")],
+        "00:00:40": [("ÁUDIO", "Comprou o lote 20 por R$ 9.700 pelo lote.")],
+    }
+    answer = {
+        "sold": True, "sale_timestamp": "00:00:40", "sale_quote": "Comprou o lote 20",
+        "price_timestamp": "00:00:40", "price_quote": "R$ 9.700 pelo lote",
+        "price_basis": "lot_total", "total_price": 9700,
+    }
+    accepted = _review_update(lot, answer, sources, (0, 5000))
+    assert (accepted.sold, accepted.unit_price, accepted.total_price, accepted.price_basis) == (
+        True, None, 9700, "lot_total",
+    )
+    wrong = _review_update(lot, {**answer, "total_price": 9750}, sources, (0, 5000))
+    assert wrong.sold is True and wrong.total_price is None and wrong.price_needs_review
+    stale = _review_update(lot, {**answer, "price_timestamp": "00:00:15", "price_quote": "R$ 3.000",
+                                  "price_basis": "per_head", "unit_price": 3000}, sources, (0, 5000))
+    assert stale.sold is True and stale.unit_price is None and stale.price_needs_review
+
+
+def test_same_label_quantity_revision_stays_one_offering_and_uses_stamped_count(tmp_path):
+    class Client:
+        def complete(self, system, user):
+            assert system == "extract"
+            return '[{"lot_number":"22","num_animals":6,"timestamp_start":"00:01:00"}]'
+
+    prompt, review = tmp_path / "extract.txt", tmp_path / "review.txt"
+    prompt.write_text("extract", encoding="utf-8")
+    review.write_text("review", encoding="utf-8")
+    evidence = "\n".join([
+        "[00:01:00] TELA: LOTE | 22 | 06 NOVILHAS | VALOR POR ANIMAL | R$ 0",
+        "[00:01:05] TELA: LOTE | 22 | 06 NOVILHAS | VALOR POR ANIMAL | R$ 0",
+        "[00:02:00] TELA: LOTE | 22 | 09 NOVILHAS | VALOR POR ANIMAL | R$ 3.400",
+        "[00:02:05] TELA: LOTE | 22 | 09 NOVILHAS | VALOR POR ANIMAL | R$ 3.510 | VENDIDO",
+    ])
+    lot, = extract_lots([Window(0, 600, "test", evidence)], Client(), prompt, tmp_path / "lots.json",
+                        settlement_prompt_path=review)
+    assert (lot.offering_index, lot.num_animals, lot.unit_price, lot.total_price) == (1, 9, 3510, 31590)

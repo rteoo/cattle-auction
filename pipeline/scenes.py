@@ -100,6 +100,7 @@ def detect_scene_changes(
     min_gap: float = 2.0,
     threshold: float | None = None,
     timeout: float = 1800.0,
+    region: tuple[int, int, int, int] | None = None,
 ) -> list[float]:
     """Find timestamps (seconds) where the screen actually changed.
 
@@ -113,6 +114,13 @@ def detect_scene_changes(
     above the cutoff), not an error swallowed silently — the caller decides
     the fallback (typically fixed-interval sampling).
     """
+    crop = ""
+    if region is not None:
+        x, y, width, height = region
+        # Ignore invalid crops or crops outside a lower-resolution input.
+        fits = f"gte(iw,{x + width})*gte(ih,{y + height})"
+        crop = (f"crop=w='if({fits},{width},iw)':h='if({fits},{height},ih)'"
+                f":x='if({fits},{x},0)':y='if({fits},{y},0)':exact=1,")
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -122,7 +130,7 @@ def detect_scene_changes(
         "-an",
         "-vf",
         (
-            f"scale={_ANALYSIS_WIDTH}:-2,fps={_ANALYSIS_FPS},"
+            f"{crop}scale={_ANALYSIS_WIDTH}:-2,fps={_ANALYSIS_FPS},"
             "select='gt(scene,-1)',metadata=print:key=lavfi.scene_score"
         ),
         "-f",

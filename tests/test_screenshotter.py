@@ -88,6 +88,26 @@ def test_scene_sampling_falls_back_to_interval_when_no_changes_detected(monkeypa
     assert "falling back to interval" in out
 
 
+def test_evidence_grid_adds_flash_and_uses_one_frame_per_exported_second(monkeypatch, tmp_path):
+    monkeypatch.setattr(screenshotter, "_video_duration", lambda path: 12)
+    monkeypatch.setattr(screenshotter.subprocess, "Popen", _make_fake_popen(12))
+    scans = []
+
+    def find_overlay(path):
+        scans.append(path)
+        return [3.5, 5.5]
+
+    monkeypatch.setattr(screenshotter, "candidate_times", find_overlay)
+    monkeypatch.setattr(screenshotter.subprocess, "run", _fake_run_writes_output([]))
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    for _ in range(2):
+        shots = screenshotter.extract_screenshots(video, tmp_path, "vid", sampling="evidence", interval=5)
+        assert [frame.seconds for frame in shots] == [0, 3.5, 5.5, 10]
+        assert [frame.timestamp_str for frame in shots] == ["00:00:00", "00:00:03", "00:00:05", "00:00:10"]
+    assert scans == [video]
+
+
 def test_scene_frame_command_uses_jpeg_quality_flag_and_extension(monkeypatch, tmp_path):
     monkeypatch.setattr(screenshotter, "detect_scene_changes", lambda video_path, **kw: [0.0])
     monkeypatch.setattr(screenshotter, "_video_duration", lambda video_path: 5.0)

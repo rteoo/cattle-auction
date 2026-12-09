@@ -9,9 +9,11 @@ from pathlib import Path
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 
 from pipeline.checkpoint import write_json
+from pipeline.sale_overlay import candidate_times
 from pipeline.scenes import detect_scene_changes
 
 _MIN_GAP = 2.0
+EVIDENCE_INTERVAL = 5
 _FRAME_INDEX_VERSION = 2
 _SHOWINFO_PTS = re.compile(r"showinfo.*\bn:\s*\d+.*\bpts_time:\s*([\d.eE+\-]+)")
 
@@ -30,11 +32,14 @@ def extract_screenshots(
     interval: int = 30,
     sampling: str = "interval",
     safety_interval: int = 60,
+    scene_region: tuple[int, int, int, int] | None = None,
 ) -> list[Screenshot]:
     """Extract screenshots from the OCR video, by fixed interval or by scene change.
 
     `sampling="interval"` samples one frame every `interval` seconds — blind to
     content, but simple and predictable.
+
+    `sampling="evidence"` adds brief sale-overlay candidates to the interval grid.
 
     `sampling="scene"` samples where the auction "lot board" graphic actually
     changed (see `pipeline.scenes.detect_scene_changes`), unioned with a coarse
@@ -58,6 +63,7 @@ def extract_screenshots(
                 interval,
                 safety_interval,
                 source_key=source_key,
+                scene_region=scene_region,
             )
             and _cached_frames_usable(cached_screenshots)
         ):
@@ -76,7 +82,8 @@ def extract_screenshots(
     _clear_frames(screenshots_dir)
 
     if sampling == "scene":
-        scene_timestamps = detect_scene_changes(video_path)
+        scene_options = {"region": scene_region} if scene_region is not None else {}
+        scene_timestamps = detect_scene_changes(video_path, **scene_options)
         if not scene_timestamps:
             print("  Scene detection found no changes; falling back to interval sampling.")
             screenshots = _extract_interval(video_path, screenshots_dir, interval)
@@ -86,6 +93,15 @@ def extract_screenshots(
             screenshots = _extract_at_timestamps(video_path, screenshots_dir, timestamps)
     else:
         screenshots = _extract_interval(video_path, screenshots_dir, interval)
+        if sampling == "evidence" and (times := candidate_times(video_path)):
+            # Each exported second must refer to one frame. Never combine a
+            # sale stamp from one frame with a different board in that second.
+            overlay_frames = _extract_at_timestamps(
+                video_path, screenshots_dir, times, description="Extracting sale-overlay candidates",
+            )
+            by_second = {frame.timestamp_str: frame for frame in screenshots}
+            by_second.update((frame.timestamp_str, frame) for frame in overlay_frames)
+            screenshots = sorted(by_second.values(), key=lambda frame: frame.seconds)
 
     if not screenshots:
         raise RuntimeError("No timestamped video frames could be extracted.")
@@ -97,6 +113,7 @@ def extract_screenshots(
         interval=interval,
         safety_interval=safety_interval,
         source_key=source_key,
+        scene_region=scene_region,
     )
     return screenshots
 
@@ -160,6 +177,8 @@ def _extract_at_timestamps(
     video_path: Path,
     screenshots_dir: Path,
     timestamps: list[float],
+    *,
+    description: str = "Extracting scene frames",
 ) -> list[Screenshot]:
     """Extract one frame per timestamp, each with its own ffmpeg seek-and-grab call."""
     screenshots: list[Screenshot] = []
@@ -174,7 +193,7 @@ def _extract_at_timestamps(
         TimeRemainingColumn(),
     ) as progress:
         task = progress.add_task(
-            f"Extracting frames (scene-based, {len(timestamps)} frames)",
+            f"{description} ({len(timestamps)} frames)",
             total=len(timestamps),
             ts="00:00:00",
         )
@@ -313,6 +332,7 @@ def _save(
     interval: int,
     safety_interval: int,
     source_key: dict,
+    scene_region: tuple[int, int, int, int] | None = None,
 ) -> None:
     data = {
         "version": _FRAME_INDEX_VERSION,
@@ -320,6 +340,7 @@ def _save(
         "interval": interval,
         "safety_interval": safety_interval,
         "source_key": source_key,
+        "scene_region": list(scene_region) if scene_region is not None else None,
         "screenshots": [
             {"seconds": s.seconds, "timestamp_str": s.timestamp_str, "path": str(s.path)}
             for s in screenshots
@@ -363,6 +384,7 @@ def _parse_index(raw) -> tuple[list[Screenshot], dict]:
         "interval": raw.get("interval"),
         "safety_interval": raw.get("safety_interval"),
         "source_key": raw.get("source_key"),
+        "scene_region": raw.get("scene_region"),
     }
     return screenshots, params
 
@@ -374,6 +396,7 @@ def _params_match(
     safety_interval: int,
     *,
     source_key=None,
+    scene_region=None,
 ) -> bool:
     if cached_params.get("version") != _FRAME_INDEX_VERSION:
         return False
@@ -386,7 +409,9 @@ def _params_match(
     # ignores `interval`, interval sampling ignores the safety grid. Otherwise
     # an unrelated flag change would throw away expensive cached frames.
     if sampling == "scene":
-        return cached_params.get("safety_interval") == safety_interval
+        expected_region = list(scene_region) if scene_region is not None else None
+        return (cached_params.get("safety_interval") == safety_interval
+                and cached_params.get("scene_region") == expected_region)
     return cached_params.get("interval") == interval
 
 

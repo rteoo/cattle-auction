@@ -76,7 +76,11 @@ def _install_stubs(monkeypatch, tmp_path, *, segments, duration=3600.0):
         return [Screenshot(seconds=0, timestamp_str="00:00:00", path=output_dir / "f.jpg")]
 
     monkeypatch.setattr(main.screenshotter, "extract_screenshots", fake_screenshots)
-    monkeypatch.setattr(main.ocr, "run_ocr", lambda shots, output_path: {"00:00:00": ["LOTE 1"]})
+    def fake_ocr(shots, output_path, **kwargs):
+        captured["ocr_options"] = kwargs
+        return {"00:00:00": ["LOTE 1"]}
+
+    monkeypatch.setattr(main.ocr, "run_ocr", fake_ocr)
 
     def fake_aggregate(segs, ocr_results, **kwargs):
         captured["aggregated_segments"] = segs
@@ -130,6 +134,14 @@ def test_frame_sampling_flags_reach_the_screenshot_stage(monkeypatch, tmp_path):
 
     assert captured["sampling"] == "scene"
     assert captured["safety_interval"] == 45
+
+
+def test_cli_defaults_to_dense_grid_and_overlay_detection(monkeypatch, tmp_path):
+    captured = _install_stubs(monkeypatch, tmp_path, segments=[])
+    result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert captured["interval"] == 5 and captured["sampling"] == "evidence"
+    assert captured["ocr_options"] == {"sale_overlay": True}
 
 
 def test_cost_bills_transcription_when_whisper_actually_ran(monkeypatch, tmp_path):

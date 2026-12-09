@@ -1,6 +1,6 @@
 from models.lot import Lot
 from pipeline.aggregator import Window
-from pipeline.board_evidence import filter_unmarked_lot_ids, finalize_board_evidence
+from pipeline.board_evidence import collect_boards, filter_unmarked_lot_ids, finalize_board_evidence
 
 
 def test_board_cross_check_flags_conflicting_amount_only_on_same_lot():
@@ -84,3 +84,12 @@ def test_marker_guard_preserves_lots_with_no_matching_ocr_candidate():
     lot = Lot(lot_number="24", timestamp_start="00:00:30")
     window = Window(0, 600, "test", "[00:00:30] TELA: Patrocinador | 240 | 24B")
     assert filter_unmarked_lot_ids({"24": lot}, [window]) == {"24": lot}
+
+
+def test_joined_category_abbreviation_keeps_count_and_price():
+    window = Window(
+        6800, 6840, "review",
+        "[01:53:40] TELA: LOTE | VALORPORANIMAL | 17 | 05VACASP.-36M-NELORE | R$ | 5.900 | VENDIDO",
+    )
+    board, = collect_boards([window], {"17"})["17"]
+    assert (board.quantity, board.category, board.price, board.sold_stamp) == (5, "vaca", 590000, True)

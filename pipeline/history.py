@@ -9,7 +9,37 @@ from models.cattle_classification import classify_cattle, finished_market_catego
 from models.lot import AuctionResult, price_to_cents
 
 _APPLICATION_ID = int.from_bytes(b"CAUC", "big")
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
+
+_LOT_FIELDS = """
+    video_id TEXT NOT NULL REFERENCES auctions(video_id) ON DELETE CASCADE,
+    lot_number TEXT NOT NULL,
+    sex TEXT,
+    category TEXT,
+    num_animals INTEGER,
+    age_months INTEGER,
+    breed TEXT,
+    unit_price_cents INTEGER,
+    total_price_cents INTEGER,
+    sold INTEGER CHECK (sold IN (0, 1)),
+    timestamp_start TEXT,
+    notes TEXT,
+    sale_timestamp TEXT,
+    raw_price TEXT,
+    price_basis TEXT,
+    price_needs_review INTEGER NOT NULL CHECK (price_needs_review IN (0, 1)),
+    price_timestamp TEXT,
+"""
+_CONFIRMED_FIELDS = """
+    SELECT a.video_id, a.video_url, a.auction_date, a.date_reported,
+           a.city, a.auctioneer, a.farm, a.auction_type,
+           l.lot_number, l.category, l.sex, l.breed, l.age_months, l.num_animals,
+           l.unit_price_cents, l.total_price_cents, l.sale_timestamp, l.price_timestamp
+"""
+_CONFIRMED_FROM = """
+    FROM auctions AS a JOIN lots AS l USING (video_id)
+    WHERE l.sold = 1 AND l.price_needs_review = 0 AND l.unit_price_cents > 0
+"""
 
 _SCHEMA_V1 = (
     """
@@ -26,39 +56,10 @@ _SCHEMA_V1 = (
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
-    """
-    CREATE TABLE lots (
-        video_id TEXT NOT NULL REFERENCES auctions(video_id) ON DELETE CASCADE,
-        lot_number TEXT NOT NULL,
-        sex TEXT,
-        category TEXT,
-        num_animals INTEGER,
-        age_months INTEGER,
-        breed TEXT,
-        unit_price_cents INTEGER,
-        total_price_cents INTEGER,
-        sold INTEGER CHECK (sold IN (0, 1)),
-        timestamp_start TEXT,
-        notes TEXT,
-        sale_timestamp TEXT,
-        raw_price TEXT,
-        price_basis TEXT,
-        price_needs_review INTEGER NOT NULL CHECK (price_needs_review IN (0, 1)),
-        price_timestamp TEXT,
-        PRIMARY KEY (video_id, lot_number)
-    )
-    """,
+    f"CREATE TABLE lots ({_LOT_FIELDS} PRIMARY KEY (video_id, lot_number))",
     "CREATE INDEX auctions_city_date ON auctions (city, auction_date)",
     "CREATE INDEX auctions_auctioneer_date ON auctions (auctioneer, auction_date)",
-    """
-    CREATE VIEW confirmed_prices AS
-    SELECT a.video_id, a.video_url, a.auction_date, a.date_reported,
-           a.city, a.auctioneer, a.farm, a.auction_type,
-           l.lot_number, l.category, l.sex, l.breed, l.age_months, l.num_animals,
-           l.unit_price_cents, l.total_price_cents, l.sale_timestamp, l.price_timestamp
-    FROM auctions AS a JOIN lots AS l USING (video_id)
-    WHERE l.sold = 1 AND l.price_needs_review = 0 AND l.unit_price_cents > 0
-    """,
+    f"CREATE VIEW confirmed_prices AS {_CONFIRMED_FIELDS} {_CONFIRMED_FROM}",
 )
 
 
@@ -81,6 +82,30 @@ def _upgrade_v1_to_v2(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version = 2")
 
 
+def _upgrade_v2_to_v3(db: sqlite3.Connection) -> None:
+    db.execute("DROP VIEW confirmed_prices")
+    db.execute("ALTER TABLE lots RENAME TO lots_v2")
+    db.execute(f"""
+        CREATE TABLE lots (
+            {_LOT_FIELDS}
+            raw_category TEXT, standard_category TEXT, market_category TEXT,
+            offering_index INTEGER NOT NULL DEFAULT 1 CHECK (offering_index > 0),
+            bid_received INTEGER CHECK (bid_received IN (0, 1)),
+            PRIMARY KEY (video_id, lot_number, offering_index)
+        )
+    """)
+    columns = (
+        "video_id, lot_number, sex, category, num_animals, age_months, breed, "
+        "unit_price_cents, total_price_cents, sold, timestamp_start, notes, sale_timestamp, "
+        "raw_price, price_basis, price_needs_review, price_timestamp, raw_category, standard_category, market_category"
+    )
+    db.execute(f"INSERT INTO lots ({columns}, bid_received) "
+               f"SELECT {columns}, CASE WHEN sold = 1 THEN 1 END FROM lots_v2")
+    db.execute("DROP TABLE lots_v2")
+    db.execute(f"CREATE VIEW confirmed_prices AS {_CONFIRMED_FIELDS}, l.offering_index {_CONFIRMED_FROM}")
+    db.execute("PRAGMA user_version = 3")
+
+
 def initialize(path: Path) -> None:
     """Create or upgrade the schema before the pipeline spends time or API credits."""
     try:
@@ -93,6 +118,9 @@ def initialize(path: Path) -> None:
             if application_id == _APPLICATION_ID:
                 if version == 1:
                     _upgrade_v1_to_v2(db)
+                    _upgrade_v2_to_v3(db)
+                elif version == 2:
+                    _upgrade_v2_to_v3(db)
                 elif version != _SCHEMA_VERSION:
                     raise HistoryError(f"Unsupported auction history schema version {version} in {path}.")
                 return
@@ -105,6 +133,7 @@ def initialize(path: Path) -> None:
                 db.execute(statement)
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
             _upgrade_v1_to_v2(db)
+            _upgrade_v2_to_v3(db)
     except (OSError, sqlite3.Error) as exc:
         raise HistoryError(f"Could not open SQLite history at {path}: {exc}") from exc
 
@@ -151,15 +180,17 @@ def save(path: Path, result: AuctionResult) -> None:
                     video_id, lot_number, sex, category, num_animals, age_months, breed,
                     unit_price_cents, total_price_cents, sold, timestamp_start, notes,
                     sale_timestamp, raw_price, price_basis, price_needs_review, price_timestamp,
-                    raw_category, standard_category, market_category
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_category, standard_category, market_category, offering_index, bid_received
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     (result.video_id, lot.lot_number, lot.sex, lot.category, lot.num_animals,
-                     lot.age_months, lot.breed, price_to_cents(lot.unit_price),
-                     price_to_cents(lot.total_price), lot.sold, lot.timestamp_start, lot.notes,
+                     lot.age_months, lot.breed, price_to_cents(lot.unit_price) if lot.sold is True else None,
+                     price_to_cents(lot.total_price) if lot.sold is True else None,
+                     lot.sold, lot.timestamp_start, lot.notes,
                      lot.sale_timestamp, lot.raw_price, lot.price_basis, lot.price_needs_review,
-                     lot.price_timestamp, lot.raw_category, lot.standard_category, lot.market_category)
+                     lot.price_timestamp, lot.raw_category, lot.standard_category, lot.market_category,
+                     lot.offering_index, lot.bid_received)
                     for lot in result.lots
                 ),
             )

@@ -39,7 +39,7 @@ def test_standard_category_comparison_preserves_auction_terms_and_unmapped_lots(
     ]
 
 
-def test_lot_table_labels_disputed_and_unconfirmed_prices(monkeypatch):
+def test_lot_table_only_prints_confirmed_prices(monkeypatch):
     output = StringIO()
     monkeypatch.setattr(main, "console", Console(file=output, width=160))
     main._print_table([
@@ -47,9 +47,28 @@ def test_lot_table_labels_disputed_and_unconfirmed_prices(monkeypatch):
             update={"price_needs_review": True}
         ),
         lot(2, "macho", "bezerro", 5, unit_price=3100),
+        Lot(lot_number="3", sold=True, total_price=8500, price_basis="lot_total"),
     ])
-    assert "2,400.00 (em revisão)" in output.getvalue()
-    assert "3,100.00 (lance)" in output.getvalue()
+    assert "incerto" in output.getvalue()
+    assert "8,500.00 / lote" in output.getvalue()
+    assert "2,400.00" not in output.getvalue()
+    assert "3,100.00" not in output.getvalue()
+
+
+def test_summary_distinguishes_confirmed_no_bid_from_unknown_sale_and_price():
+    lots = [
+        Lot(lot_number="1", sold=False, bid_received=False),
+        Lot(lot_number="2", sold=False, bid_received=True),
+        Lot(lot_number="3"),
+        Lot(lot_number="4", sold=True, bid_received=True, price_needs_review=True),
+        Lot(lot_number="5", sold=True, bid_received=True, total_price=6000, price_basis="lot_total"),
+    ]
+    summary = _calculate_summary(lots)
+    assert summary["not_sold"] == 2
+    assert summary["unknown_sale_status"] == 1
+    assert summary["no_bid_lots"] == 1
+    assert summary["sold_without_price"] == 1
+    assert summary["priced_lots"] == 0
 
 
 class TestCalculateSummary:

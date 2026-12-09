@@ -9,7 +9,10 @@ from pydantic import ValidationError
 
 from models.lot import Lot, coerce_price_value, lot_number_sort_key, price_to_cents
 from pipeline.aggregator import Window
-from pipeline.board_evidence import filter_unmarked_lot_ids, finalize_board_evidence
+from pipeline.board_evidence import (
+    apply_stamped_sales, collect_boards, filter_unmarked_lot_ids,
+    finalize_board_evidence, group_offerings, offering_key,
+)
 from pipeline.checkpoint import write_json
 from pipeline.settlement import reconcile_settlements
 
@@ -53,6 +56,8 @@ class LLMClient:
         if self.provider != "openai":
             return self.complete(system, user)
         schema = Lot.model_json_schema()
+        for field in ("offering_index", "bid_received"):
+            schema["properties"].pop(field)
         for field_schema in schema["properties"].values():
             field_schema.pop("default", None)
         schema["required"] = list(schema["properties"])
@@ -161,7 +166,7 @@ def extract_lots(
         client,
         system_prompt,
         windows,
-        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 7},
+        extra={"verify_prompt": verify_prompt, "settlement_prompt": settlement_prompt, "window_validation": 8},
     )
     cached = _load_cached_checkpoint(output_path, provenance, _load, "Lots", allow_legacy=False)
     try:
@@ -275,11 +280,24 @@ def extract_lots(
             "will not be re-sent on the next run."
         )
 
+    observations_by_offering = {}
+    boards_by_offering = {}
+    if settlement_prompt is not None:
+        observations = [lot for i in sorted(completed) for lot in completed[i]]
+        boards = collect_boards(windows, set(lots_by_number), discover=True)
+        observations_by_offering, boards_by_offering = group_offerings(observations, boards)
+        lots_by_number = {}
+        for offering in observations_by_offering.values():
+            for lot in offering:
+                _merge(lots_by_number, lot)
+
     before_marker_check = len(lots_by_number)
     lots_by_number = filter_unmarked_lot_ids(lots_by_number, windows)
     rejected_unmarked = before_marker_check - len(lots_by_number)
     if rejected_unmarked:
         print(f"  Filtered {rejected_unmarked} OCR lot ID(s) with no board or audio support.")
+
+    stamped_sales = apply_stamped_sales(lots_by_number, boards_by_offering) if settlement_prompt else set()
 
     # Finalize: apply statistical outlier filter + re-check invariants
     # + fill any missing total deterministically.
@@ -367,7 +385,7 @@ def extract_lots(
     # Confirmed outliers that exceed the Tukey bounds would be nulled here by
     # `_sanity_check(lot, bounds=bounds)`, undoing the verification. So for
     # lots that survived verification, skip the bounds check — they're trusted.
-    confirmed_lot_numbers = set()
+    confirmed_lot_numbers = set(stamped_sales)
     if settlement_prompt is None and verify_prompt is not None:
         confirmed_lot_numbers = {
             num for num, lot in lots_by_number.items()
@@ -376,14 +394,22 @@ def extract_lots(
 
     settlement_path = output_path.with_suffix(".settlement.json")
     if settlement_prompt is not None:
-        observed_states = {}
-        for window_lots in completed.values():
-            for observation in window_lots:
-                if observation.sold is not None:
-                    observed_states.setdefault(observation.lot_number, set()).add(observation.sold)
-        disputed = {label for label, states in observed_states.items() if len(states) > 1 and label in lots_by_number}
+        disputed = {
+            key for key, observations in observations_by_offering.items()
+            if key in lots_by_number and len({lot.sold for lot in observations if lot.sold is not None}) > 1
+        } - stamped_sales
+        frame_owners = {}
+        for key, frames in boards_by_offering.items():
+            if key in lots_by_number:
+                for board in frames:
+                    if board.live:
+                        owner = frame_owners.setdefault(board.time, key)
+                        if owner != key:
+                            frame_owners[board.time] = None
+        live_frames = {time: key for time, key in frame_owners.items() if key is not None}
         updates = reconcile_settlements(lots_by_number, windows, client, settlement_prompt,
-                                        bounds, settlement_path, provenance, disputed)
+                                        bounds, settlement_path, provenance, disputed,
+                                        confirmed=stamped_sales, live_frames=live_frames)
         lots_by_number.update(updates)
         confirmed_lot_numbers.update(updates)
         for label in disputed - updates.keys():
@@ -396,10 +422,10 @@ def extract_lots(
         checked = _sanity_check(lot, bounds=applied_bounds)
         if settlement_prompt is not None:
             if checked.sold is not True:
-                checked = checked.model_copy(update={"unit_price": None, "total_price": None})
-            elif checked.unit_price == 0:
-                checked = checked.model_copy(update={"unit_price": None, "total_price": None,
-                                                      "price_needs_review": True})
+                checked = checked.model_copy(update={
+                    "unit_price": None, "total_price": None, "raw_price": None,
+                    "price_timestamp": None, "price_basis": None,
+                })
         if checked.unit_price is not None and checked.num_animals and checked.num_animals > 0:
             data = checked.model_dump()
             data["total_price"] = price_to_cents(checked.unit_price) * checked.num_animals / 100
@@ -407,8 +433,15 @@ def extract_lots(
         lots_by_number[lot_number] = checked
 
     if settlement_prompt is not None:
-        lots_by_number = finalize_board_evidence(lots_by_number, windows)
-    lots = sorted(lots_by_number.values(), key=lambda lot: lot_number_sort_key(lot.lot_number))
+        lots_by_number = finalize_board_evidence(lots_by_number, windows, boards=boards_by_offering,
+                                                 stamped_sales=stamped_sales)
+        for key, lot in lots_by_number.items():
+            if lot.price_needs_review or lot.unit_price == 0:
+                lots_by_number[key] = lot.model_copy(update={
+                    "unit_price": None, "total_price": None, "raw_price": None, "price_basis": None,
+                    "price_timestamp": None, "price_needs_review": True,
+                })
+    lots = sorted(lots_by_number.values(), key=lambda lot: (lot_number_sort_key(lot.lot_number), lot.offering_index))
     _save(lots, output_path)
     _save_checkpoint_provenance(provenance, _checkpoint_meta_path(output_path))
     write_json(quality_path, {"status": "complete", "provenance": provenance, "windows": window_report,
@@ -677,6 +710,8 @@ def _validate_lots(data: list[dict]) -> list[Lot]:
             continue
         try:
             values = dict(item)
+            for field in ("offering_index", "bid_received"):
+                values.pop(field, None)  # Set during evidence reconciliation.
             basis = values.get("price_basis")
             if basis in ("per_arroba", "unknown"):
                 fields = ("unit_price", "total_price")
@@ -715,11 +750,12 @@ def _validate_lots(data: list[dict]) -> list[Lot]:
 
 
 def _merge(lots_by_number: dict[str, Lot], new_lot: Lot) -> None:
-    if new_lot.lot_number not in lots_by_number:
-        lots_by_number[new_lot.lot_number] = new_lot
+    key = offering_key(new_lot)
+    if key not in lots_by_number:
+        lots_by_number[key] = new_lot
         return
 
-    existing = lots_by_number[new_lot.lot_number]
+    existing = lots_by_number[key]
     existing_data = existing.model_dump()
     new_data = new_lot.model_dump()
 
@@ -753,7 +789,7 @@ def _merge(lots_by_number: dict[str, Lot], new_lot: Lot) -> None:
             prices_conflict or existing.price_needs_review or new_lot.price_needs_review
         )
 
-    lots_by_number[new_lot.lot_number] = Lot(**merged)
+    lots_by_number[key] = Lot(**merged)
 
 
 def _save(lots: list[Lot], path: Path) -> None:

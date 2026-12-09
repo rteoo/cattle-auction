@@ -127,9 +127,11 @@ def test_v1_history_backfills_once_and_replaces_only_the_rerun(v1_history, monke
 
     categories = "SELECT lot_number, category, raw_category, standard_category, market_category FROM lots ORDER BY lot_number"
     with closing(sqlite3.connect(v1_history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT * FROM confirmed_prices ORDER BY lot_number").fetchall() == view_before
+        assert db.execute("SELECT * FROM confirmed_prices ORDER BY lot_number").fetchall() == [
+            (*row, 1) for row in view_before
+        ]
         assert db.execute("SELECT * FROM auctions ORDER BY video_id").fetchall() == auctions_before
         assert db.execute(categories).fetchall() == [
             ("07A", "bois gordos", None, "boi gordo", "boi gordo"),
@@ -168,4 +170,21 @@ def test_failed_v1_backfill_rolls_back_schema_and_records(v1_history, monkeypatc
 
     history.initialize(v1_history)
     with closing(sqlite3.connect(v1_history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+
+
+def test_v2_history_keeps_legacy_records_and_stores_reused_labels(v1_history):
+    with closing(sqlite3.connect(v1_history)) as db, db:
+        history._upgrade_v1_to_v2(db)
+    history.initialize(v1_history)
+    history.save(v1_history, auction("new", [
+        Lot(lot_number="60", offering_index=1, category="novilha", sold=False, bid_received=False, unit_price=3300),
+        Lot(lot_number="60", offering_index=2, category="boi", sold=True, bid_received=True, unit_price=8200),
+    ]))
+    with closing(sqlite3.connect(v1_history)) as db:
+        assert db.execute(
+            "SELECT offering_index, sold, bid_received, unit_price_cents FROM lots "
+            "WHERE video_id = 'new' AND lot_number = '60' ORDER BY offering_index"
+        ).fetchall() == [(1, 0, 0, None), (2, 1, 1, 820000)]
+        assert db.execute("SELECT offering_index FROM confirmed_prices WHERE video_id = 'new'").fetchall() == [(2,)]
+        assert db.execute("SELECT COUNT(*) FROM lots WHERE video_id <> 'new'").fetchone() == (3,)
