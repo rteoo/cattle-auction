@@ -398,3 +398,21 @@ def test_refusing_to_sell_needs_a_following_lot_transition():
     sources["02:54:51"] = [("ÁUDIO", "Seguinte.")]
     sold = _review_update(lot, answer, sources, (0, 5000), board_linked=True)
     assert sold is not None and sold.sold is False and sold.bid_received is None and sold.unit_price is None
+
+
+def test_scoped_evidence_reads_a_short_later_pass_of_a_returning_lot():
+    from pipeline.settlement import _scoped_evidence
+    periods = [(0, 200), (300, 400), (600, 610)]
+    frame_keys = {t: "7" for first, last in periods for t in range(first, last + 1, 5)}
+    sources = {"00:10:08": [("ÁUDIO", "Vendido, parabéns.")]}
+    scoped, linked = _scoped_evidence("7", "7", sources, sources, periods, {}, frame_keys, sorted(frame_keys))
+    assert "00:10:08" in scoped and "00:10:08" in linked
+
+
+def test_new_bid_on_a_later_pass_voids_an_earlier_closing_but_a_board_replay_does_not():
+    from pipeline.settlement import _reoffered
+    periods = [(2500, 2560), (6360, 6430)]
+    assert _reoffered("00:42:43", periods, {2550: 358000, 6400: 340000, 6420: 320000})
+    # The board shown again at the same amount during a recap is not a new offer.
+    assert not _reoffered("00:42:43", periods, {2550: 358000, 6400: 358000})
+    assert not _reoffered("01:47:07", periods, {2550: 358000, 6400: 340000, 6420: 320000})

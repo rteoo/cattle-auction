@@ -241,11 +241,10 @@ def _explicit_recaps(sources, lots):
 
 def _scoped_evidence(target, lot_number, evidence, sources, periods, recaps, frame_keys, frame_times):
     if periods:
-        # ceiling: two sustained displays per offering keep prompts bounded.
-        selected = sorted(periods, key=lambda span: (span[1] - span[0], span[1]), reverse=True)[:2]
+        # Lots return to the ring and often sell on a later, shorter pass, so every display counts.
         evidence = {t: lines for t, lines in sources.items()
                     if any(max(first, last - _BEFORE_BOARD_END) <= _seconds(t) <= last + _AFTER_BOARD_END
-                           for first, last in selected)}
+                           for first, last in periods)}
     scoped = {}
     board_linked = set()
     for timestamp, lines in evidence.items():
@@ -278,6 +277,17 @@ def _bidding_continued(timestamp, periods, board_prices):
                for (_, previous), (t, price) in zip(quotes, quotes[1:]))
 
 
+def _reoffered(timestamp, periods, board_prices):
+    """Whether the lot returned to the board with a new bid after this call."""
+    close = _seconds(timestamp)
+    if close is None:
+        return False
+    earlier = [price for t, price in sorted(board_prices.items()) if t <= close]
+    reference = earlier[-1] if earlier else None
+    return any(first > close and price != reference
+               for first, last in periods for t, price in board_prices.items() if first <= t <= last)
+
+
 def _direct_review(lot, evidence: _OfferingEvidence, bounds, *, allow_congratulations=True):
     decisions = []
     for timestamp in sorted(evidence.board_linked | evidence.recaps.keys(), key=_seconds):
@@ -295,7 +305,8 @@ def _direct_review(lot, evidence: _OfferingEvidence, bounds, *, allow_congratula
                 sold = True
             else:
                 continue
-            if _bidding_continued(timestamp, evidence.live_periods, evidence.board_prices):
+            if (_bidding_continued(timestamp, evidence.live_periods, evidence.board_prices)
+                    or _reoffered(timestamp, evidence.live_periods, evidence.board_prices)):
                 continue
             answer = {"sold": sold, "sale_timestamp": timestamp, "sale_quote": body}
             if decision := _review_update(lot, answer, evidence.lines, bounds,

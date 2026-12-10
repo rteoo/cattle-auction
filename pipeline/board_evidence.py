@@ -260,8 +260,13 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
             calculator_price = _grid_head_price(tokens, {a for a in amounts if a >= _MIN_HEAD_PRICE})
             if calculator_price:
                 amounts = {calculator_price}
+        board_price = calculator_price or (next(iter(amounts)) if len(amounts) == 1 else None)
+        if len(ids) > 1:
+            # Ages, head counts and logo digits can equal an audio-only label;
+            # the field printed under the LOTE heading is the board's own label.
+            positional = _grid_label(fields, currency_positions, header + 1, board_price)
+            ids = {positional} if positional in ids else ids
         if read_live_label and not ids and (per_head or calculator_price):
-            board_price = calculator_price or (next(iter(amounts)) if len(amounts) == 1 else None)
             if label := _grid_label(fields, currency_positions, header + 1, board_price):
                 ids.add(label)
         if len(ids) != 1:
@@ -429,14 +434,21 @@ def finalize_board_evidence(
     revised = dict(lots)
     for key, lot in lots.items():
         label = lot.lot_number
-        if boards.get(key) or lot.timestamp_start or any((lot.category, lot.num_animals, lot.breed)):
+        if boards.get(key):
+            continue
+        candidates = [other for other, frames in boards.items()
+                      if label.isdecimal() and frames and frames[0].label.isdecimal()
+                      and int(frames[0].label) == int(label)]
+        # Spoken "lote 18" for the board's 018 is the same offering, not a second one.
+        if lot.sold is None and not lot.sale_timestamp and len(candidates) == 1:
+            revised.pop(key)
+            continue
+        if lot.timestamp_start or any((lot.category, lot.num_animals, lot.breed)):
             continue
         if lot.sold is None and not lot.sale_timestamp:
             revised.pop(key)
         elif (label.isdecimal() and lot.sold is True and lot.sale_timestamp
               and _explicit_recap(label, lot.sale_timestamp, sources)):
-            candidates = [other for other, frames in boards.items()
-                          if frames and frames[0].label.isdecimal() and int(frames[0].label) == int(label)]
             if len(candidates) != 1:
                 continue
             target_key = candidates[0]

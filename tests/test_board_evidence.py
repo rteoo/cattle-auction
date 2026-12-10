@@ -169,3 +169,26 @@ def test_calculator_grid_requires_weight_and_both_rates_to_reconcile():
     # One rate that does not reproduce the bid is not enough to call it per head.
     assert not _live(line.replace("R$500,00", "R$520,00"))
     assert not _live("R$4.140,00 | LOTE: | 22BOI(S)NELORE | KG: | PESO | 01 | VALORKG: | VALOR")
+
+
+def test_age_or_logo_digit_equal_to_a_known_label_keeps_the_printed_label():
+    line = ("LOTE | NA | 018 | PARANAIBA | 70 | Leiloes | VALORPORANIMALRS | 325KG | 3.900,00 | PESO | "
+            "18GARROTES | MEDIO | 18 | NELORE")
+    assert _live(line, {"018", "18", "70"}) == ("018", 390000, 18, "garrote")
+
+
+def test_unresolved_spoken_label_folds_into_its_padded_board_offering():
+    lots = {
+        "018": Lot(lot_number="018", num_animals=18, timestamp_start="00:01:00"),
+        "18": Lot(lot_number="18", timestamp_start="00:01:30"),
+        "21": Lot(lot_number="21", sold=False, sale_timestamp="00:03:30", timestamp_start="00:03:00"),
+        "33": Lot(lot_number="33", timestamp_start="00:04:00"),
+    }
+    window = Window(0, 600, "test", "\n".join([
+        "[00:01:00] TELA: LOTE | VALOR POR ANIMAL | 018 | 18GARROTES-18M-NELORE",
+        "[00:03:00] TELA: LOTE | VALOR POR ANIMAL | 021 | 31BEZERRAS-10M-NELORE",
+        "[00:01:30] ÁUDIO: Lote 18, garrotes.",
+    ]))
+    checked = finalize_board_evidence(lots, [window])
+    # A stated outcome is never discarded, and a label with no board twin stays.
+    assert set(checked) == {"018", "21", "33"}
