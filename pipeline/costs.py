@@ -25,6 +25,9 @@ _FALLBACK_PRICES: dict[str, float] = {"input": 0.40, "output": 1.60}
 # Groq Whisper Large v3 Turbo pricing (see pipeline/transcriber.py docstring).
 GROQ_WHISPER_USD_PER_HOUR: float = 0.04
 
+# OpenAI gpt-transcribe, billed per audio minute, used by the closing pass.
+GPT_TRANSCRIBE_USD_PER_MINUTE: float = 0.0045
+
 
 def estimate_cost(
     model: str,
@@ -33,6 +36,7 @@ def estimate_cost(
     *,
     transcriber: str = "groq",
     audio_seconds: float = 0.0,
+    closing_audio_seconds: float = 0.0,
 ) -> dict[str, float]:
     """Estimate USD cost for one video's LLM extraction + transcription.
 
@@ -51,6 +55,8 @@ def estimate_cost(
         # mlx and cpp run locally and cost nothing to run; any other/unknown
         # transcriber name is treated the same way (no billable API involved).
         transcription_usd = 0.0
+    # Closing clips sent to gpt-transcribe, whatever backend made the primary transcript.
+    transcription_usd += (closing_audio_seconds / 60.0) * GPT_TRANSCRIBE_USD_PER_MINUTE
 
     total_usd = llm_usd + transcription_usd
 

@@ -133,7 +133,8 @@ uv run --frozen python main.py --batch-file links.txt --batch-name maio-2026 [OP
 | `--transcriber` | `groq` | Transcription backend: `groq`, `mlx`, or `cpp` |
 | `--whisper-model` | `medium` | Model size for `mlx` and `cpp`: `tiny`, `base`, `small`, `medium`, `large-v3` |
 | `--cpp-model` | auto | Path to a ggml model file for whisper.cpp |
-| `--parakeet-model` | off | Optional local Parakeet GGUF for a second pass over unresolved live-board closings |
+| `--closing-transcriber` | `gpt-transcribe` | Second transcription pass over unresolved live-board closings: `gpt-transcribe` (OpenAI, US$0.0045 per audio minute), `parakeet` (local), or `off`. Defaults to `parakeet` when `--parakeet-model` is given. |
+| `--parakeet-model` | none | Local Parakeet GGUF for `--closing-transcriber parakeet` |
 | `--frame-sampling` | `evidence` | Combine a fixed grid with candidates for brief green sale stamps. Choose `interval` for the grid alone or `scene` for board-change sampling with a safety grid. |
 | `--screenshot-interval` | `5` | Seconds between frames in `evidence` or `interval` sampling |
 | `--safety-interval` | `5` | Seconds between safety-grid frames in `scene` sampling |
@@ -156,8 +157,11 @@ must read `VENDIDO` and the same frame must carry the lot label, quantity
 and a positive per-head price to confirm a stamped sale. Other layouts use
 timestamped board and audio evidence to confirm settlement.
 
-Use `--parakeet-model /path/to/parakeet.gguf` to recheck unresolved closings
-with a local Parakeet runtime. [Setup, matching rules, and validation](docs/parakeet-closing-review.md)
+By default the CLI rechecks unresolved closings with OpenAI gpt-transcribe,
+using the same `OPENAI_API_KEY` as extraction. Only the audio around live-board
+closings is sent, and the run's cost includes those minutes. Use
+`--parakeet-model /path/to/parakeet.gguf` to run the pass locally instead, or
+`--closing-transcriber off` to skip it. [Setup, matching rules, and validation](docs/parakeet-closing-review.md)
 
 Use `--frame-sampling scene --ocr-region X Y WIDTH HEIGHT` to monitor a known
 board position in a fast catalogue. Use `--ocr-video-height 720` when small
@@ -191,9 +195,9 @@ Every run writes to `output/<video_id>/`:
 | `ocr_results_<id>.json` | Screen text per timestamp |
 | `lots_<id>.json` | First-pass lots |
 | `lots_<id>.quality.json` | Window validation statuses and a count of OCR-only lot IDs rejected by the board-marker check |
-| `closing_audio/` | Timestamped, resumable Parakeet clips when `--parakeet-model` is used |
+| `closing_audio/` | Timestamped, resumable clips from the closing pass, cached per backend |
 | `metadata_<id>.json` | Date, city, auctioneer, farm, and auction type |
-| `result_<id>.json` | Final metadata, lots, optional Parakeet revisions, and estimated cost |
+| `result_<id>.json` | Final metadata, lots, closing-pass revisions, and estimated cost |
 
 Each lot follows this schema:
 

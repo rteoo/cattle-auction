@@ -249,6 +249,34 @@ label, and none changed a decision. Sale-level recall on the other seven
 broadcasts has not been remeasured. That requires fresh, independently
 reviewed closings.
 
+## gpt-transcribe as the default closing backend
+
+OpenAI `gpt-transcribe` returns text without timestamps: it rejects
+`verbose_json`. The backend therefore cuts each closing clip into chunks of
+about 8 seconds (between 5 and 11), cutting at the quietest 100 ms frame. It
+stamps each chunk's text with the chunk's start and end and does not send
+digital silence. The replay used the same frozen first-pass lots, OCR and
+primary transcripts as the Parakeet rows, and the same reviewed references.
+
+| Closing pass | MG sales | MG exact prices | GO sales | GO exact prices | Sales outside the references, MG / GO |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None, the first pass only | 28/66 | 12/44 | 33/34 | 33/33 | 8 / 4 |
+| Parakeet | 57/66 | 34/44 | 33/34 | 33/33 | 19 / 4 |
+| gpt-transcribe | 56/66 | 32/44 | 34/34 | 33/33 | 27 / 6 |
+
+For the sales both backends confirmed, gpt-transcribe placed 68 of 70 MG and
+37 of 37 GO sales within 10 seconds of Parakeet's sale time. gpt-transcribe
+recovered MG lot 211's price but missed lots 666 and 114. It also confirmed
+lot 5 without a price. No reviewed no-sale became a sale with either backend.
+gpt-transcribe confirmed more sales outside the reviewed sample: 13 MG labels
+and 3 GO labels, all GO ones without a price. The GO reference comes from a
+full-archive stamp scan, so its extra sales deserve a check before they are
+trusted. The replay billed 11,933 seconds of audio, an estimated US$0.89 for
+both broadcasts at US$0.0045 per minute.
+
+gpt-transcribe needs no local runtime, and it uses the `OPENAI_API_KEY` that
+extraction already requires. It is therefore the CLI default.
+
 ## How the workflow matches a closing
 
 1. Run the primary transcript, OCR and lot extraction. Use the exact printed
@@ -301,6 +329,7 @@ the frozen baseline and give the replay a separate output directory.
 
 ```bash
 uv run --frozen python -m bench.closing_replay \
+  --transcriber parakeet \
   --audio INPUT/audio_VIDEO_ID.wav \
   --transcript INPUT/transcript_VIDEO_ID.json \
   --ocr INPUT/ocr_results_VIDEO_ID.json \

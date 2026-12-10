@@ -47,10 +47,24 @@ def test_download_only_caches_multiple_archives_before_creating_clients(tmp_path
     assert saved == [(video_id, 720) for video_id in ids]
 
 
+class _FakeClosing:
+    label = "fake closing pass"
+
+    def __init__(self, captured, billed_seconds=0.0):
+        self.captured = captured
+        self.billed_seconds = billed_seconds
+
+    def review(self, audio_path, cache_dir, lots, windows, *, resume):
+        self.captured["closing_review"] = resume
+        return lots
+
+
 def _install_stubs(monkeypatch, tmp_path, *, segments, duration=3600.0):
     """Stub every pipeline stage so only main's wiring is exercised."""
     captured = {}
 
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(main.gpt_transcribe, "GptTranscribe", lambda: _FakeClosing(captured))
     monkeypatch.setattr(main.downloader, "get_video_id", lambda url: "vid")
     monkeypatch.setattr(
         main.downloader, "get_video_info",
@@ -153,6 +167,9 @@ def test_cli_parakeet_updates_the_final_lots_and_passes_resume_flag(monkeypatch,
     calls = []
 
     class ClosingTranscriber:
+        label = "local Parakeet"
+        billed_seconds = 0.0
+
         def __init__(self, path):
             assert path == model
 
@@ -300,3 +317,30 @@ def test_invalid_history_path_fails_before_a_paid_run(monkeypatch, tmp_path):
 
     assert result.exit_code == 1
     assert "Could not open SQLite history" in result.output
+
+
+def test_cli_defaults_to_gpt_transcribe_closing_pass_and_bills_its_minutes(monkeypatch, tmp_path):
+    captured = _install_stubs(monkeypatch, tmp_path, segments=[])
+    monkeypatch.setattr(main.gpt_transcribe, "GptTranscribe", lambda: _FakeClosing(captured, billed_seconds=600))
+    result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert captured["closing_review"] is True
+    recorded = json.loads((tmp_path / "vid" / "result_vid.json").read_text(encoding="utf-8"))
+    # 1h of Groq audio, the stubbed LLM usage, and 10 minutes of closing audio at $0.0045/min.
+    assert recorded["cost_usd"] == round(0.04 + 0.10 + 0.25 + 10 * 0.0045, 6)
+
+
+def test_cli_closing_pass_can_be_turned_off(monkeypatch, tmp_path):
+    captured = _install_stubs(monkeypatch, tmp_path, segments=[])
+    result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path),
+                                          "--closing-transcriber", "off"])
+    assert result.exit_code == 0, result.output
+    assert "closing_review" not in captured
+
+
+def test_cli_gpt_transcribe_closing_pass_requires_an_openai_key(monkeypatch, tmp_path):
+    _install_stubs(monkeypatch, tmp_path, segments=[])
+    monkeypatch.delenv("OPENAI_API_KEY")
+    result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "OPENAI_API_KEY" in result.output
