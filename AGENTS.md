@@ -291,6 +291,8 @@ When changing extraction behavior, update or add tests in `tests/test_extractor.
 
 Do not make the default transcriber local-only; the repo currently optimizes the default path for fast cloud transcription.
 
+The closing pass (`--closing-transcriber`) re-transcribes only the clips around live-board closings of unresolved lots. It defaults to OpenAI `gpt-transcribe` (`pipeline/gpt_transcribe.py`), which returns no timestamps, so each clip is cut into roughly 8-second chunks at the quietest point and each chunk's text is stamped with that chunk's bounds. `parakeet` runs locally from `--parakeet-model`; `off` skips the pass. Both backends share the clip cache in `pipeline/closing_audio.py`.
+
 ## External Tools And Costs
 
 On the Oracle worker, use `/data/run-auctions` for auction jobs. Pass multiple

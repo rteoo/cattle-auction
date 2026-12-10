@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from rich.console import Console
 from rich.table import Table
 
 from models.lot import AuctionResult
-from pipeline import aggregator, costs, downloader, extractor, history, ocr, parakeet, screenshotter
+from pipeline import aggregator, costs, downloader, extractor, gpt_transcribe, history, ocr, parakeet, screenshotter
 from pipeline import transcriber as transcriber_mod
 from pipeline.checkpoint import write_json
 from pipeline.closing_review import audit_primary_prices
@@ -95,9 +96,17 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
     help="Path to ggml model file for whisper.cpp (auto-detected if omitted).",
 )
 @click.option(
+    "--closing-transcriber",
+    type=click.Choice(["gpt-transcribe", "parakeet", "off"]),
+    default=None,
+    help="Second transcription pass around live-board closings for unresolved lots. "
+         "Defaults to parakeet when --parakeet-model is given, otherwise gpt-transcribe "
+         "(OpenAI, requires OPENAI_API_KEY).",
+)
+@click.option(
     "--parakeet-model",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Run a local Parakeet closing pass for unresolved lots using this GGUF model.",
+    help="Local Parakeet GGUF model for --closing-transcriber parakeet.",
 )
 @click.option(
     "--screenshot-interval",
@@ -168,6 +177,7 @@ def cli(
     transcriber,
     whisper_model,
     cpp_model,
+    closing_transcriber,
     parakeet_model,
     screenshot_interval,
     frame_sampling,
@@ -202,6 +212,14 @@ def cli(
             raise click.ClickException(f"{len(failures)} broadcast download(s) failed.")
         return
 
+    if closing_transcriber is None:
+        closing_transcriber = "parakeet" if parakeet_model is not None else "gpt-transcribe"
+    if closing_transcriber == "parakeet" and parakeet_model is None:
+        raise click.UsageError("--closing-transcriber parakeet requires --parakeet-model.")
+    if closing_transcriber == "gpt-transcribe" and not os.environ.get("OPENAI_API_KEY"):
+        raise click.UsageError("--closing-transcriber gpt-transcribe requires OPENAI_API_KEY. "
+                               "Use --closing-transcriber off to skip the closing pass.")
+
     if sqlite_db is not None:
         try:
             history.initialize(sqlite_db)
@@ -218,6 +236,7 @@ def cli(
             transcriber=transcriber,
             whisper_model=whisper_model,
             cpp_model=cpp_model,
+            closing_transcriber=closing_transcriber,
             parakeet_model=parakeet_model,
             screenshot_interval=screenshot_interval,
             frame_sampling=frame_sampling,
@@ -245,6 +264,7 @@ def cli(
         transcriber=transcriber,
         whisper_model=whisper_model,
         cpp_model=cpp_model,
+        closing_transcriber=closing_transcriber,
         parakeet_model=parakeet_model,
         screenshot_interval=screenshot_interval,
         frame_sampling=frame_sampling,
@@ -281,8 +301,12 @@ def _run_single_url(
     safety_interval=60,
     ocr_region=None,
     parakeet_model=None,
+    closing_transcriber=None,
 ):
-    closing_transcriber = parakeet.Parakeet(parakeet_model) if parakeet_model is not None else None
+    if closing_transcriber is None:
+        closing_transcriber = "parakeet" if parakeet_model is not None else "off"
+    closing = (parakeet.Parakeet(parakeet_model) if closing_transcriber == "parakeet"
+               else gpt_transcribe.GptTranscribe() if closing_transcriber == "gpt-transcribe" else None)
     model = extractor.default_model(provider)
     client = extractor.LLMClient(provider=provider, model=model)
 
@@ -290,6 +314,7 @@ def _run_single_url(
     console.print(f"  URL:         {url}")
     console.print(f"  Transcriber: {transcriber}" + (f" / {whisper_model}" if transcriber != "groq" else " (Whisper Large v3 Turbo)"))
     console.print(f"  Extractor:   {provider} / {model}")
+    console.print(f"  Closing:     {closing.label if closing is not None else 'off'}")
     console.print(f"  OCR video:   {ocr_video_height}p")
     console.print()
 
@@ -395,9 +420,9 @@ def _run_single_url(
         output_path=run_dir / f"lots_{video_id}.json",
         settlement_prompt_path=PROMPTS_DIR / "settlement.txt",
     )
-    if closing_transcriber is not None:
-        console.print("  Reviewing unresolved close calls with local Parakeet.")
-        lots = closing_transcriber.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume)
+    if closing is not None:
+        console.print(f"  Reviewing unresolved close calls with {closing.label}.")
+        lots = closing.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume)
     lots = audit_primary_prices(lots, windows)
     _done(t0)
 
@@ -420,6 +445,7 @@ def _run_single_url(
         client.output_tokens,
         transcriber=transcriber,
         audio_seconds=0.0 if transcript_was_cached else (audio_seconds or 0.0),
+        closing_audio_seconds=closing.billed_seconds if closing is not None else 0.0,
     )
 
     result = AuctionResult(
@@ -505,6 +531,7 @@ def _run_batch(
     sqlite_db=None,
     ocr_region=None,
     parakeet_model=None,
+    closing_transcriber=None,
 ):
     output_root = Path(output_dir)
     report_dir = _batch_report_dir(output_root, batch_name)
@@ -530,6 +557,7 @@ def _run_batch(
                 whisper_model=whisper_model,
                 cpp_model=cpp_model,
                 parakeet_model=parakeet_model,
+                closing_transcriber=closing_transcriber,
                 screenshot_interval=screenshot_interval,
                 frame_sampling=frame_sampling,
                 safety_interval=safety_interval,
