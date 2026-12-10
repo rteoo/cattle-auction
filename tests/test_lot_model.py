@@ -101,48 +101,134 @@ class TestCattleClassification:
         ("category", "sex", "standard", "market"),
         [
             ("bezerros", "macho", "bezerro", None),
-            ("bezerros de ano", "macho", "bezerro de ano", None),
-            ("bezerra de ano", "fêmea", "bezerra de ano", None),
-            ("desmama", "macho", "bezerro de desmama", None),
-            ("desmama", "fêmea", "bezerra de desmama", None),
-            ("desmama", None, None, None),
-            ("bezerras desmamadas", "femeas", "bezerra de desmama", None),
+            ("bezerros de ano", "macho", "bezerro", None),
+            ("bezerra de ano", "fêmea", "bezerra", None),
+            ("desmama", "macho", "desmama macho", None),
+            ("desmama", "fêmea", "desmama fêmea", None),
+            ("desmama", None, "desmama", None),
+            ("bezerras desmamadas", "femeas", "desmama fêmea", None),
             ("garrote", None, "garrote", None),
-            ("novilho", "macho", "novilho", None),
+            ("novilho", "macho", "garrote", None),
             ("novilhas", "fêmea", "novilha", None),
             ("04 NOVILHAS - 17M - ANELORADAS", "fêmea", "novilha", None),
             ("N0VILHAS", "fêmea", "novilha", None),
             ("N0VILHA", "fêmea", "novilha", None),
             ("2 N0VILHAS ANEL0RADAS 24M - 436 KG", "fêmea", "novilha", None),
-            ("N0VILHAS GIR0LANDA", "fêmea", "novilha", None),
+            ("N0VILHAS GIR0LANDA", "fêmea", "novilha leiteira", None),
             ("4 BEZERRAS NEL0RADA 10M - 170 KG", "fêmea", "bezerra", None),
             ("VACAS CRUZADAS", "fêmea", "vaca", None),
+            ("BEZERR0 GIR0LAND0", "macho", "bezerro leiteiro", None),
             ("N0VILHA E BEZERRA", "fêmea", None, None),
             ("novilhas - 17m - bezerras", "fêmea", None, None),
-            ("32MACHOSNELORE/ANELORADO25MESES360KG", "macho", None, None),
-            ("vaca parida", "fêmea", "vaca parida", None),
-            ("vacas com cria ao pé", "fêmea", "vaca parida", None),
+            ("32MACHOSNELORE/ANELORADO25MESES360KG", "macho", "boi magro", None),
+            ("vaca parida", "fêmea", "vaca com cria", None),
+            ("vacas com cria ao pé", "fêmea", "vaca com cria", None),
+            ("VACAC/CRIA", "fêmea", "vaca com cria", None),
+            ("vacas com bezerros", None, "vaca com cria", None),
             ("vacas boiadeiras", "fêmea", "vaca magra", None),
             ("vaca magra", "fêmea", "vaca magra", None),
+            ("vacas leiteiras", None, "vaca leiteira", None),
+            ("vacas prenhes", "fêmea", "vaca prenhe", None),
+            ("novilhas prenhas", None, "novilha prenhe", None),
             ("touro", "macho", "touro", None),
+            ("tourinho", "macho", "touro", None),
             ("boi magro", "macho", "boi magro", None),
             ("boi", "macho", "boi", None),
             ("vaca", "fêmea", "vaca", None),
             ("bois gordos", "macho", "boi gordo", "boi gordo"),
             ("vaca gorda", "fêmea", "vaca gorda", "vaca gorda"),
-            ("novilhas gordas", None, "novilha gorda", "novilha gorda"),
+            ("novilhas gordas", None, "novilha", None),
             ("novilha gorda", "macho", None, None),
             ("bezerros", "misto", None, None),
             ("bezerros e bezerras", "misto", None, None),
-            ("tourinho", "macho", None, None),
             ("macho", "macho", None, None),
             (None, "fêmea", None, None),
         ],
     )
     def test_requires_explicit_compatible_category(self, category, sex, standard, market):
-        lot = Lot(lot_number="01", category=category, sex=sex, age_months=30, unit_price=4200)
+        lot = Lot(lot_number="01", category=category, sex=sex, unit_price=4200)
 
         assert (lot.standard_category, lot.market_category) == (standard, market)
+
+    @pytest.mark.parametrize(
+        ("sex", "age", "standard"),
+        [
+            ("macho", 6, None),  # calves under 8 months sell with their dams
+            ("macho", 8, "desmama macho"),
+            ("fêmea", 9, "desmama fêmea"),
+            ("macho", 10, "bezerro"),
+            ("fêmea", 17, "bezerra"),
+            ("macho", 18, "garrote"),
+            ("fêmea", 23, "novilha"),
+            ("macho", 24, "boi"),
+            ("fêmea", 48, "vaca"),
+            ("misto", 12, None),
+            (None, 12, None),
+        ],
+    )
+    def test_age_classifies_only_without_a_category_word(self, sex, age, standard):
+        assert Lot(lot_number="01", category=sex, sex=sex, age_months=age).standard_category == standard
+
+    def test_category_word_wins_over_age(self):
+        lot = Lot(lot_number="01", category="novilhas", sex="fêmea", age_months=30)
+
+        assert lot.standard_category == "novilha"
+
+    @pytest.mark.parametrize(
+        ("category", "weight", "standard", "market"),
+        [
+            ("bois", 300, "boi magro", None),
+            ("bois", 412, "boi magro", None),  # nearer the 375 kg magro reference
+            ("bois", 413, "boi gordo", "boi gordo"),
+            ("vacas", 352, "vaca magra", None),
+            ("vacas", 353, "vaca gorda", "vaca gorda"),
+            ("vacas magras", 500, "vaca magra", None),  # the auction word wins
+            ("vacas paridas", 500, "vaca com cria", None),
+            ("garrotes", 500, "garrote", None),
+        ],
+    )
+    def test_weight_sets_boi_and_vaca_condition_by_nearest_reference(self, category, weight, standard, market):
+        lot = Lot(lot_number="01", category=category, weight_kg=weight)
+
+        assert (lot.standard_category, lot.market_category) == (standard, market)
+
+    @pytest.mark.parametrize(
+        ("description", "weight"),
+        [("VACAS 12@", 360), ("BOIS 15,5 @", 465), ("NOVILHAS 24M - 436 KG", 436), ("BOIS 18 KG 400 KG", None)],
+    )
+    def test_reads_one_live_weight_per_head_from_the_description(self, description, weight):
+        assert Lot(lot_number="01", category=description).classification.weight_kg == weight
+
+    @pytest.mark.parametrize(
+        ("category", "breed", "group", "aptitude"),
+        [
+            ("novilhas", "Nelore", "nelore", "corte"),
+            ("NOVILHAS ANELORADAS", None, "mestiço", "corte"),
+            ("bezerros", "mestiço", "mestiço", "corte"),
+            ("MACHOS NELORE/ANELORADO", None, "mestiço", "corte"),
+            ("bezerros", "1/2 sangue Angus", "cruzamento industrial", "corte"),
+            ("bezerros F1", None, "cruzamento industrial", "corte"),
+            ("VACAS CRUZADAS", None, "outros", None),
+            ("vacas", "Girolando", "outros", "leite"),
+            ("vacas", "Holandesa", "outros", "leite"),
+            ("vacas", "Gir", "outros", None),
+            ("vacas", "Tabapuã", "outros", None),
+            ("vacas", "Guzerá e Nelore", None, None),
+            ("vacas", None, None, None),
+        ],
+    )
+    def test_breed_group_and_aptitude(self, category, breed, group, aptitude):
+        cattle = Lot(lot_number="01", category=category, breed=breed).classification
+
+        assert (cattle.breed_group, cattle.aptitude) == (group, aptitude)
+
+    def test_cruzado_is_not_cruzamento_industrial(self):
+        assert Lot(lot_number="01", category="garrotes", breed="cruzado").classification.breed_group == "outros"
+
+    def test_solteira_and_vazia_record_the_negative_attributes(self):
+        cattle = Lot(lot_number="01", category="vacas solteiras vazias").classification
+
+        assert (cattle.with_calf, cattle.pregnant) == (False, False)
 
     def test_legacy_result_keeps_description_and_derives_category_on_serialization(self):
         result = AuctionResult.model_validate({
@@ -154,14 +240,14 @@ class TestCattleClassification:
         assert saved["lot_number"] == "1"
         assert saved["category"] == "vacas com cria ao pé"
         assert saved["age_months"] == 30
-        assert saved["standard_category"] == "vaca parida"
+        assert saved["standard_category"] == "vaca com cria"
         assert saved["market_category"] is None
+        assert saved["classification"]["with_calf"] is True
         assert Lot.model_validate(saved).model_dump() == saved
 
     def test_derived_keys_are_read_only_and_recomputed_after_input_changes(self):
         fields = Lot.model_json_schema()["properties"]
-        assert "standard_category" not in fields
-        assert "market_category" not in fields
+        assert {"standard_category", "market_category", "classification"}.isdisjoint(fields)
 
         data = Lot(lot_number="A10", category="boi gordo", sex="macho").model_dump()
         data["category"] = "boi magro"

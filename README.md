@@ -252,7 +252,9 @@ uv run --frozen python main.py --batch-file links.txt --sqlite-db output/auction
 
 SQLite stores auction metadata in `auctions` and individual records in `lots`.
 History schema v3 adds `offering_index` to the lot key and records
-`bid_received`. Opening a v1 or v2 history upgrades it in one transaction.
+`bid_received`. Schema v4 adds `weight_kg` and the classification tiers:
+`cattle_class`, `cattle_condition`, `pregnant`, `with_calf`, `aptitude` and
+`breed_group`. Opening a v1, v2 or v3 history upgrades it in one transaction.
 Older versions of the CLI require a backup of the earlier schema to keep
 writing to that history.
 A successful rerun replaces that video's records in one transaction. Other
@@ -377,29 +379,50 @@ uv run --frozen python -m bench.provider_compare PILOT --model claude-haiku-5-5 
 
 ### Cattle categories across auctions
 
-Each lot retains its reported `category` and can carry `raw_category`, the
-wording found in the transcript or OCR. `standard_category` groups explicit
-PT-BR terms for cross-auction reporting. For example, `vacas boiadeiras` maps
-to `vaca magra`. A label such as `machos` records sex and leaves the category
-open. Breeding condition and weaning qualifiers remain meaningful.
-The replacement categories follow [Scot Consultoria's table](https://www.scotconsultoria.com.br/cotacoes/reposicao/).
+Each lot keeps its reported `category` and can carry `raw_category`, the
+wording found in the transcript or OCR. `classification` derives tiers from
+that wording, `sex`, `age_months`, `breed` and `weight_kg`. A tier stays null
+when its evidence is missing or contradictory.
 
-The separate `market_category` identifies an explicit finished-cattle class.
-A CEPEA boi-gordo series can describe finished steers. The DATAGRO cache
-also distinguishes finished cows and heifers. Neither local series supplies a
-replacement-calf quote.
-A price comparison still requires compatible units, location, date and animal
-specification. A bid per head cannot be compared directly with a finished-cattle
-quote per arroba. [DATAGRO indicator methodology](https://www.datagro.com/docs/public/Metodologia_do_Indicador_de_Precos_do_Boi_DATAGRO.pdf)
+| Tier | Values | Evidence |
+|---|---|---|
+| `sex` | macho, fêmea, misto | recorded sex, else the category word |
+| `cattle_class` | macho: desmama, bezerro, garrote, boi, touro; fêmea: desmama, bezerra, novilha, vaca | the category word, else the age |
+| `condition` | magro, gordo (boi and vaca only) | the word (magro, boiadeira, gordo), else the weight |
+| `with_calf`, `pregnant` | true or false (novilha and vaca) | parida, com cria, c/cria, solteira; prenhe, vazia |
+| `aptitude` | corte, leite | leiteira, holandês, jersey, girolando, gir leiteiro; beef breed groups |
+| `breed_group` | nelore, mestiço, cruzamento industrial, outros | anelorado and azebuado are mestiço; Angus, ½ sangue, F1, Brangus and taurino are cruzamento industrial; cruzado stays outros |
+
+The auctioneer's category word wins over the age, and the age wins over the
+weight. A novilha stays a novilha at 30 months. Without a category word the
+age classes are desmama 8–9 months, bezerro or bezerra 10–17, garrote or
+novilha 18–23 and boi or vaca from 24. Calves under 8 months sell with their
+dams as `vaca com cria` and get no class of their own.
+
+Condition weights are live weight per head, with the arroba at 30 kg. They are
+references, so a weight takes the condition whose reference is nearest:
+
+| Class | magro | gordo |
+|---|---|---|
+| boi | 11,5–12,5 @ (345–375 kg) | above 15 @ (450 kg) |
+| vaca | 10,5–11,5 @ (315–345 kg) | above 12 @ (360 kg) |
+
+`standard_category` joins the tiers into one reporting label, such as
+`desmama macho`, `vaca com cria`, `vaca leiteira`, `boi magro` or
+`novilha prenhe`. `market_category` is `boi gordo` or `vaca gorda` for
+finished beef cattle. CEPEA and DATAGRO quote the 15 kg carcass arroba, so a
+price comparison must convert live weight and still needs compatible units,
+location and date. A bid per head cannot be compared directly with a quote per
+arroba. [DATAGRO indicator methodology](https://www.datagro.com/docs/public/Metodologia_do_Indicador_de_Precos_do_Boi_DATAGRO.pdf)
 
 The batch JSON includes each auction's `category_crosswalk` with lot counts
 and `standard_category_prices` with headcount-weighted confirmed per-head
 prices. Unmapped descriptions are available for review. Historical lots without
 a source phrase can be classified from their existing category.
 
-Opening a v1 auction history with `--sqlite-db` upgrades it transactionally
-to v2. Existing rows receive derived categories from the stored category and
-sex. The original source wording is available only for newly observed lots.
+Opening an older auction history with `--sqlite-db` upgrades it
+transactionally to v4. Existing rows are reclassified into the tiers from
+their stored wording, sex, age and breed. The original source wording is available only for newly observed lots.
 Use the v2 CLI for subsequent writes.
 
 To score saved output, run `bench/analyze.py` on the result and reference files.

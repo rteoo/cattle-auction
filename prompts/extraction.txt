@@ -5,8 +5,9 @@ Campos de cada objeto:
 - sex: "macho", "fêmea", "misto" ou null. Inferir do gênero da categoria se explícita. Não marque misto sem evidência de ambos os sexos.
 - category: categoria em português no singular, incluindo condição relevante quando explícita, por exemplo "vaca parida".
 - raw_category: copie literalmente a expressão que identifica a categoria deste lote na tela ou na transcrição, incluindo qualificadores como "de desmama", "magras" ou "com cria ao pé". Separe quantidade, raça e idade. Sem expressão identificável, use null.
-- num_animals: quantidade de animais, inteiro positivo ou null. O rótulo do lote não é a quantidade.
+- num_animals: quantidade de animais, inteiro positivo ou null. O rótulo do lote não é a quantidade. Em vaca com cria, conte cada vaca com seu bezerro como um animal.
 - age_months: idade em meses, inteiro ou null.
+- weight_kg: peso vivo médio por cabeça em kg, quando informado; caso contrário null. Não converta arrobas nem estime.
 - breed: raça ou grau de sangue, ou null. "Anelorado" não é equivalente a "Nelore".
 - timestamp_start: marcador de início da negociação no vídeo ou null.
 - sold: true para arremate confirmado, false para retirada ou fechamento sem venda, null para resultado incerto.
