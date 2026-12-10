@@ -1,6 +1,8 @@
 from models.lot import Lot
 from pipeline.aggregator import Window
-from pipeline.board_evidence import collect_boards, filter_unmarked_lot_ids, finalize_board_evidence, group_offerings
+from pipeline.board_evidence import (
+    _board, collect_boards, filter_unmarked_lot_ids, finalize_board_evidence, group_offerings,
+)
 
 
 def test_damaged_calculator_description_requires_both_rates_to_identify_live_label():
@@ -132,3 +134,38 @@ def test_two_distinct_live_groups_can_seed_a_reused_label_without_a_model_candid
     assert {key: {b.price for b in boards} for key, boards in frames.items()} == {
         "60": {490000}, "60#2": {820000},
     }
+
+
+def _live(line, labels=frozenset()):
+    board = _board(0, line, set(labels), discover=True, read_live_label=True)
+    return board and board.live and (board.label, board.price, board.quantity, board.category)
+
+
+def test_glued_currency_heading_reads_bare_amount_not_rate_tokens():
+    line = ("LOTE | NA | 084 | VALORPORANIMALRS | PESO | 480 | KG | 5.300.00 | 3VACAS-NELORE | "
+            "VALORLTRS:15.900,00 | R$11,04 | R$331,25")
+    assert _live(line) == ("084", 530000, 3, "vaca")
+    # Without a readable per-head amount the rate tokens must not stand in for it.
+    assert _live(line.replace(" | 5.300.00", "")) == ("084", None, 3, "vaca")
+
+
+def test_damaged_or_truncated_per_head_heading_and_rs_currency():
+    assert _live("R$6.025,00 | Lote | LEILAOVIRTUAL | VALGRPORANMAL | 05 | 30MACHOSNELORE25MESES | RS14,31") == (
+        "05", 602500, 30, "macho")
+    assert _live("PRECO POR ANIM | LOTE | QUANTIDADE | RS3.350,00 | 75 | 2") == ("75", 335000, None, None)
+
+
+def test_grid_label_skips_farm_name_and_price_after_heading():
+    assert _live("LOTE | FAZENDAPOTENCIA | VALORPORANIMAL | 01 | R$ | 2.480 | 10 BEZERRAS-12M") == (
+        "01", 248000, 10, "bezerra")
+    assert _live("LOTE | QUANTIDADE/SEXO/RACA/IDADE: | VALORPORANIMAL: | 3BEZERRANELORE0-12M | R$ | 6100 | 400") == (
+        "400", 610000, 3, "bezerra")
+
+
+def test_calculator_grid_requires_weight_and_both_rates_to_reconcile():
+    line = ("LOTE: | QTDE: | Peso KG: | Peso@: | ValorKG: | Valor@: | R$3.300,00 | LEILOES | 24 | 16M | 198 | "
+            "6,60 | R$16,67 | R$500,00")
+    assert _live(line) == ("24", 330000, None, None)
+    # One rate that does not reproduce the bid is not enough to call it per head.
+    assert not _live(line.replace("R$500,00", "R$520,00"))
+    assert not _live("R$4.140,00 | LOTE: | 22BOI(S)NELORE | KG: | PESO | 01 | VALORKG: | VALOR")
