@@ -81,12 +81,16 @@ Important options:
 --transcriber mlx|cpp|groq         # default: groq
 --whisper-model medium             # used by mlx/cpp
 --cpp-model /path/to/ggml.bin      # optional whisper.cpp model path
---screenshot-interval 30           # seconds between frames (interval sampling)
---frame-sampling interval|scene    # default: interval
---safety-interval 60               # scene sampling: coarse grid unioned with detections
+--parakeet-model /path/to/model.gguf  # optional local Parakeet closing pass for unresolved lots; off by default
+--frame-sampling evidence|interval|scene  # default: evidence
+--screenshot-interval 5            # seconds between grid frames
+--safety-interval 5                # scene sampling: grid unioned with detections
 --ocr-video-height 480             # OCR video height: 480 or 720
+--ocr-region X Y WIDTH HEIGHT      # optional board rectangle in source pixels; full-frame fallback
 --output-dir output
---no-resume                        # clear stage checkpoints before running
+--sqlite-db history.sqlite3        # optional dedicated SQLite history; off by default
+--download-only                    # cache complete audio/video broadcasts without analysis
+--no-resume                        # recompute derived checkpoints; downloaded media is kept
 --metadata / --no-metadata
 --summary / --no-summary
 --table / --no-table
@@ -157,10 +161,11 @@ Do not delete or regenerate `output/` artifacts casually. Full runs can be slow 
 
 ## Frame Sampling
 
-Two modes, selected with `--frame-sampling`:
+Three modes, selected with `--frame-sampling`:
 
-- `interval` (default) — one frame every `--screenshot-interval` seconds. Blind to content but predictable, and the mode every existing checkpoint was built with.
-- `scene` — frames where the lot board actually changed, unioned with a coarse `--safety-interval` grid so under-firing detection never loses coverage outright. Falls back to `interval` when detection returns nothing.
+- `evidence` (default) — the `--screenshot-interval` grid plus candidate frames for brief sale-overlay stamps, found by a low-resolution scan at two frames a second (`pipeline/sale_overlay.py`). Candidates still need OCR to count.
+- `interval` — one frame every `--screenshot-interval` seconds. Blind to content but predictable.
+- `scene` — frames where the lot board actually changed, unioned with a `--safety-interval` grid so under-firing detection never loses coverage outright. With `--ocr-region` it watches that rectangle for board changes. Falls back to `interval` when detection returns nothing.
 
 `screenshots_<id>.json` records source presentation timestamps and the
 sampling parameters. Indexes from before source timestamps are rebuilt.
