@@ -60,8 +60,9 @@ class _FakeClosing:
         self.captured = captured
         self.billed_seconds = billed_seconds
 
-    def review(self, audio_path, cache_dir, lots, windows, *, resume):
+    def review(self, audio_path, cache_dir, lots, windows, *, resume, client, judge_prompt):
         self.captured["closing_review"] = resume
+        self.captured["closing_judge"] = (type(client).__name__, judge_prompt.startswith("Você decide o desfecho"))
         return lots
 
 
@@ -179,7 +180,7 @@ def test_cli_parakeet_updates_the_final_lots_and_passes_resume_flag(monkeypatch,
         def __init__(self, path):
             assert path == model
 
-        def review(self, audio_path, cache_dir, lots, windows, *, resume):
+        def review(self, audio_path, cache_dir, lots, windows, *, resume, client, judge_prompt):
             calls.append((audio_path.name, cache_dir.name, lots, resume))
             return [lot.model_copy(update={"sold": True, "unit_price": 5650, "price_basis": "per_head"})]
 
@@ -331,6 +332,7 @@ def test_cli_defaults_to_gpt_transcribe_closing_pass_and_bills_its_minutes(monke
     result = CliRunner().invoke(main.cli, ["https://youtu.be/vid", "--output-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert captured["closing_review"] is True
+    assert captured["closing_judge"] == ("_FakeClient", True)
     recorded = json.loads((tmp_path / "vid" / "result_vid.json").read_text(encoding="utf-8"))
     # 1h of Groq audio, the stubbed LLM usage, and 10 minutes of closing audio at $0.0045/min.
     assert recorded["cost_usd"] == round(0.04 + 0.10 + 0.25 + 10 * 0.0045, 6)

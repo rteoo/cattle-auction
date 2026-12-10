@@ -59,3 +59,11 @@ def test_stamps_each_chunk_skips_digital_silence_and_counts_billed_audio(monkeyp
     assert all(0 <= s.start < s.end <= 29 and s.text.startswith("fala") for s in segments)
     assert segments[0].start == 0 and segments[-1].end == 29
     assert runtime.billed_seconds == 19.0
+
+
+def test_keyword_hint_echo_is_dropped_but_short_real_calls_stay():
+    from pipeline.gpt_transcribe import GptTranscribe
+    from pipeline.transcriber import Segment
+    echo = Segment(0, 8, "lote vendido, arrematado, dou-lhe, reais, cabeça.")
+    real = [Segment(8, 16, "Lote vendido!"), Segment(16, 24, "Vendido por quatro mil reais, parabéns.")]
+    assert GptTranscribe.clean(None, [echo, *real]) == real

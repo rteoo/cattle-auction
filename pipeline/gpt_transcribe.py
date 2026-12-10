@@ -8,6 +8,7 @@ to within one chunk.
 
 import io
 import os
+import re
 import sys
 import wave
 from array import array
@@ -26,6 +27,7 @@ _SILENT_PEAK = 50  # int16 peak below which a chunk is digital silence and is no
 _WORKERS = 4
 _KEYWORDS = ["lote", "vendido", "arrematado", "dou-lhe", "reais", "cabeça"]
 _CHUNKING = f"quiet-{_TARGET_SECONDS}s-{_MIN_SECONDS}-{_MAX_SECONDS}-v1"
+_KEYWORD_WORDS = {word for keyword in _KEYWORDS for word in re.findall(r"\w+", keyword.casefold())}
 
 
 def chunk_bounds(samples: array) -> list[tuple[int, int]]:
@@ -98,3 +100,11 @@ class GptTranscribe(ClosingTranscriber):
             if text:
                 segments.append(Segment(start + first / SAMPLE_RATE, start + last / SAMPLE_RATE, text))
         return segments
+
+    def clean(self, segments: list[Segment]) -> list[Segment]:
+        # On a quiet chunk the model can return the keyword hint itself
+        # ("lote vendido, arrematado, ..."), which reads as a sale confirmation.
+        # A real short call such as "Vendido!" or "Lote vendido" is kept.
+        return [segment for segment in segments
+                if not (len(words := set(re.findall(r"\w+", segment.text.casefold()))) >= 4
+                        and words <= _KEYWORD_WORDS)]
