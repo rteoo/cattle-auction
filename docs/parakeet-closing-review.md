@@ -118,8 +118,136 @@ The Minas Gerais reference still has nine missed sales. Three have a known
 hammer price (lots 2, 0 and 33), and seven other detected sales lack a
 comparable price. Two additional sale calls (lots 42 and 109) fall outside
 the adjudicated closings and are excluded from the reported gains. The
-Minas Gerais examples informed the matching rules. Accuracy on a new
-broadcast layout still requires a held-out auction.
+Minas Gerais examples informed the matching rules. The following test
+checks how those rules transfer to other broadcasts.
+
+## Seven-broadcast holdout
+
+The December 2026 validation froze PR #57 (`000ef16`) and the revised matcher
+(`d8d3649`) before reviewing new footage. Each of seven archived broadcasts
+contributed three 120-second windows starting at 25%, 50%, and 75% of its
+duration, rounded down to a multiple of five seconds. This sampled 42 minutes.
+The windows were held out from matcher development. Some channels had appeared
+in earlier pilots.
+
+Reviewers recorded printed labels, closing times, prices and units from the
+frames and two local transcripts before seeing predictions. Direct audio
+playback was unavailable to the reviewers. They left ambiguous outcomes open.
+The comparison used local Whisper large-v3-turbo in Portuguese, five-second
+RapidOCR frames, Qwen3.5-2B Q4 as the first-pass extractor and native Parakeet
+at the closings requested by each matcher. Both revisions received identical
+first-pass records. A sale required the exact printed label and a closing
+within 30 seconds. A correct price also required agreement in cents and units.
+
+| Broadcast | Confirmed in-window sales and reference prices | Exact closing matches in either revision |
+| --- | --- | ---: |
+| Mato Grosso do Sul | 015 at R$4,400/head | 0/1 |
+| Mato Grosso | No confirmed close | — |
+| Paraná | No confirmed close | — |
+| São Paulo | 24 at R$3,300/head | 0/1 |
+| Tocantins, Jaú | 400 at R$6,210/cow–calf pair and 35 at R$2,160/head | 0/2 |
+| Goiás, CBN Nova Glória | 75 at R$3,380/head | 0/1 |
+| Leiloraça | 07 at R$6,500/head | 0/1 |
+
+The reviewers identified 25 offerings and documented four stale or corrected
+board labels separately. Each revision reproduced 13 of the 25 exact offering
+labels. Both produced identical lot records on the 17 completed windows. Four
+first-pass windows failed lot-ID validation, including after the built-in retry.
+All six observed sales occurred in completed windows. Neither revision recovered
+a confirmed sale or an exact reference hammer. Five reference prices were per
+head. The sixth used a cow–calf pair, a basis the current schema cannot express.
+This sample contained no verified unsold or no-bid closing.
+
+Only two of the six sold labels reached the closing pass. MS lot 015 was
+readable on 18 recognized frames, but none qualified as a live price board.
+CBN lot 75 reached Parakeet with seven live-board frames and no parsed board
+price. The judged close time on 75 is approximate. For two other sales the
+first pass selected the following lot (13 instead of 24 and 36 instead of 35).
+It also returned 404-3 for lot 400 and a cattle description as the ID for 07.
+Starting the matcher with an empty lot list recovered no sales on any window.
+
+Both revisions emitted two sale claims. In MT they recorded D01 at R$4,650
+while the auctioneer continued asking for bids. In Leiloraça they found a
+sale within five seconds of the reviewed close but attached it to the cattle
+description instead of the printed 07. Price precision on correctly matched
+closings is undefined because there were no such matches.
+
+A separate regression replay used five original Groq Whisper Turbo and GPT-6
+Luna medium checkpoint bundles. Both revisions produced identical outputs.
+The Mato Grosso lot 62 continued taking bids after the reported R$5,190
+close. In Mato Grosso do Sul both accepted R$3,130 for lot 071. The complete
+archive shows continued negotiation and supports a later R$2,850 hammer,
+a R$280/head difference. Both claims were already marked sold by the first
+pass, so neither triggered Parakeet review. In São Paulo the extractor
+correctly abstained on 4A within the excerpt and the buyer call arrived
+just after the cutoff. Two pre-auction controls returned no lots.
+
+This test demonstrates failures on additional layouts. The two-minute clips
+provide less surrounding context than normal ten-minute extraction windows,
+and the new windows used a local first-pass model. Full-broadcast production
+recall on these channels remains unmeasured. The next validation should keep
+an entire auction unseen and test whether continuing bids or a corrected board
+can invalidate a proposed hammer before it enters the sale records.
+
+## Board parsing across broadcast layouts
+
+The holdout misses shared an upstream cause. For five of the six sales the
+board parser recognized no frame of the selling lot, and the sixth had no
+priced live frame. The matcher therefore never had a live board to anchor a
+closing to. The parser only knew the Minas Gerais and Goiás layouts. Other
+broadcasts differ in four general ways:
+
+| Variation | Example | Handling |
+| --- | --- | --- |
+| Damaged, truncated or currency-suffixed per-head heading | `VALGRPORANMAL`, `PRECO POR ANIM`, `VALORPORANIMALRS` | Normalized prefix match within two OCR edits |
+| Currency sign read as `RS`, glued to the amount, or carried by the heading | `RS3.350,00`, `R$3.300,00`, bare `4.200,00` | `R$`/`RS` prefixes; on a currency-suffixed heading only bare amounts count and `R$` tokens are treated as rates |
+| Decimal comma printed as a dot | `5.300.00` | Two final digits after thousands groups are centavos |
+| Label in a header-then-values grid | `LOTE: QTDE: Peso KG: … 24 16M 198` | First label-shaped value after `LOTE`, skipping headings, descriptions, times and the price; only on boards that qualify as live price boards |
+
+A grid board without a per-head heading counts as per head only when the
+printed weight times the per-kg rate and the arroba weight times the per-@
+rate both reproduce the amount. Per-kg rates below R$100 never compete
+with the per-head amount. When a board shows no per-head basis, the
+parser abstains.
+
+### Fresh-frame validation
+
+The parser changes were designed from the holdout clips, so those clips no
+longer test them. The validation used 38 fresh 60-second bursts (456 frames,
+five-second spacing) drawn from the full 480p archives of the seven
+broadcasts at 5–95% of each duration. Each burst was at least 240 seconds
+from every holdout window and outside the earlier pilot clips.
+
+| Broadcast | Frames with `LOTE` | Live priced boards, `d8d3649` | Live priced boards, revised |
+| --- | ---: | ---: | ---: |
+| Mato Grosso do Sul | 69 | 0 | 52 |
+| Mato Grosso | 72 | 4 | 59 |
+| Paraná | 52 | 0 | 0 |
+| São Paulo | 47 | 0 | 40 |
+| Tocantins, Jaú | 72 | 0 | 65 |
+| Goiás, CBN Nova Glória | 5 | 0 | 4 |
+| Leiloraça | 12 | 0 | 0 |
+| **Total** | **329** | **4** | **220** |
+
+An independent reviewer read the label and per-head price from a random
+sample of 45 frame images without seeing parser output: up to seven parsed
+frames per broadcast and twelve `LOTE` frames the parser left unread. On the
+33 parsed frames every label matched. The first revision mispriced five
+Mato Grosso do Sul frames by taking the per-@ rate where OCR printed the
+decimal comma as a dot. After the fix, all 31 parser prices matched the
+reviewer to the cent, and none was published where the reviewer saw no
+per-head basis. The parser read 31 of the 32 frames the reviewer priced.
+
+Paraná boards print the lot and description without a per-head amount on
+screen. Leiloraça boards often leave the per-kg and per-@ rates blank, so
+their amount cannot be confirmed as per head. Both stay unparsed by design.
+
+The Minas Gerais and Goiás closing replays produced byte-identical lot
+records before and after the change. On the full Goiás OCR the closing
+review reads 1,831 more live boards, mostly where a farm name precedes the
+label, and none changed a decision. Sale-level recall on the other seven
+broadcasts has not been remeasured. That requires fresh, independently
+reviewed closings.
 
 ## How the workflow matches a closing
 
