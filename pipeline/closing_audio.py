@@ -34,6 +34,10 @@ class ClosingTranscriber:
     def _transcribe(self, audio: wave.Wave_read, start: int, end: int) -> list[Segment]:
         raise NotImplementedError
 
+    def clean(self, segments: list[Segment]) -> list[Segment]:
+        """Drop backend-specific artifacts; applies to cached clips too."""
+        return segments
+
     def review(self, audio_path: Path, cache_dir: Path, lots: list[Lot], windows: list[Window], *,
                resume: bool = True) -> list[Lot]:
         key = {"audio": _file_identity(audio_path), **self.cache_key()}
@@ -47,7 +51,7 @@ class ClosingTranscriber:
                 path = cache / f"{start:06}-{end:06}.json"
                 cached = _read_transcript(path) if resume else None
                 if _valid_clip(cached, start, end):
-                    return cached
+                    return self.clean(cached)
                 segments = self._transcribe(audio, start, end)
                 cache.mkdir(parents=True, exist_ok=True)
                 # Use an isolated sibling so two runs cannot race on the writer's temporary filename.
@@ -55,6 +59,6 @@ class ClosingTranscriber:
                     ready = Path(scratch) / path.name
                     _save(segments, ready)
                     ready.replace(path)
-                return segments
+                return self.clean(segments)
 
             return review_closings(lots, windows, transcribe, audio.getnframes() / SAMPLE_RATE)
