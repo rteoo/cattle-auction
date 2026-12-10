@@ -343,9 +343,9 @@ def review_closings(lots: list[Lot], windows: list[Window], transcribe: Callable
     if all(lot.sold is not None for lot in inventory):
         return lots
     assigned, owners = _board_ownership(inventory, boards)
-    # ceiling: two sustained displays per offering bound replay time when a lot repeatedly returns.
-    periods = {key: sorted(spans, key=lambda p: (p[1] - p[0], p[1]), reverse=True)[:2]
-               for key, spans in sale._live_periods(owners).items() if key in by_key and by_key[key].sold is None}
+    # A returning lot often sells on a later, shorter pass, so every display is re-transcribed.
+    periods = {key: spans for key, spans in sale._live_periods(owners).items()
+               if key in by_key and by_key[key].sold is None}
     if not periods:
         return lots
     alternate = defaultdict(list)

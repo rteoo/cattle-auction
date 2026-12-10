@@ -230,3 +230,18 @@ def test_local_closing_run_reuses_valid_clips_and_recovers_corrupt_checkpoints(m
     model.write_bytes(b"different model identity")
     runtime.review(audio, directory, lots, windows)
     assert len(attempts) == 3
+
+
+def test_every_display_of_a_returning_lot_is_transcribed():
+    frames = {_fmt(t): _frame("0210", "5.650") for t in [*range(0, 101, 10), *range(200, 281, 10), 400, 410]}
+    frames.update({_fmt(t): _frame("0211", "4.900") for t in [*range(120, 181, 10), *range(300, 381, 10), 430, 440]})
+    lots = [Lot(lot_number="0210", num_animals=6), Lot(lot_number="0211", num_animals=6)]
+    requested = []
+
+    def transcribe(start, end):
+        requested.append((start, end))
+        return [Segment(411, 413, "5.650, parabéns!")] if start <= 411 < end else []
+
+    old, _ = review_closings(lots, aggregate([], frames), transcribe, duration=500)
+    assert any(start <= 410 < end for start, end in requested)
+    assert (old.sold, old.unit_price) == (True, 5650)
