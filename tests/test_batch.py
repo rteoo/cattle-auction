@@ -5,10 +5,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import pytest
 from click.testing import CliRunner
 
 from main import _batch_success_item, _build_batch_report, _format_batch_markdown, _load_batch_urls, cli
 from models.lot import AuctionResult, Lot
+
+
+@pytest.fixture(autouse=True)
+def _offline_openai_key(monkeypatch):
+    """The CLI checks for an OpenAI key up front; every paid stage is stubbed in these tests."""
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
 
 
 def _result(video_url, video_id, lots, *, date=None, city=None, auctioneer=None,

@@ -21,6 +21,12 @@ from pipeline.screenshotter import Screenshot
 from pipeline.transcriber import Segment
 
 
+@pytest.fixture(autouse=True)
+def _offline_openai_key(monkeypatch):
+    """The CLI checks for an OpenAI key up front; every paid stage is stubbed in these tests."""
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+
+
 class _FakeClient:
     def __init__(self, *args, **kwargs):
         self.input_tokens = 1_000_000
