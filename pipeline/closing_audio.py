@@ -39,7 +39,8 @@ class ClosingTranscriber:
         return segments
 
     def review(self, audio_path: Path, cache_dir: Path, lots: list[Lot], windows: list[Window], *,
-               resume: bool = True) -> list[Lot]:
+               resume: bool = True, client=None, judge_prompt: str | None = None) -> list[Lot]:
+        """Re-transcribe closings; with ``client`` and ``judge_prompt`` an LLM judges each board pass."""
         key = {"audio": _file_identity(audio_path), **self.cache_key()}
         digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
         cache = cache_dir / digest
@@ -61,4 +62,19 @@ class ClosingTranscriber:
                     ready.replace(path)
                 return self.clean(segments)
 
-            return review_closings(lots, windows, transcribe, audio.getnframes() / SAMPLE_RATE)
+            judge = None
+            if client is not None and judge_prompt is not None:
+                def judge(request: str) -> str:
+                    identity = json.dumps([client.provider, client.model, judge_prompt, request])
+                    path = cache / "judge" / f"{hashlib.sha256(identity.encode()).hexdigest()}.json"
+                    if resume and path.exists():
+                        return path.read_text(encoding="utf-8")
+                    answer = client.complete_settlements(judge_prompt, request)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+                        ready = Path(scratch) / path.name
+                        ready.write_text(answer, encoding="utf-8")
+                        ready.replace(path)
+                    return answer
+
+            return review_closings(lots, windows, transcribe, audio.getnframes() / SAMPLE_RATE, judge=judge)

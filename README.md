@@ -159,7 +159,12 @@ timestamped board and audio evidence to confirm settlement.
 
 By default the CLI rechecks unresolved closings with OpenAI gpt-transcribe,
 using the same `OPENAI_API_KEY` as extraction. Only the audio around live-board
-closings is sent, and the run's cost includes those minutes. Use
+closings is sent, and the run's cost includes those minutes. The extraction
+model then judges every board pass of each unresolved lot from both
+transcripts and the board (`prompts/closing.txt`). A decision counts only when
+it quotes an explicit confirmation from the cited line, the latest decisive
+pass wins, a later new bid voids an earlier sale, and the price must match
+the board at the close. Use
 `--parakeet-model /path/to/parakeet.gguf` to run the pass locally instead, or
 `--closing-transcriber off` to skip it. [Setup, matching rules, and validation](docs/parakeet-closing-review.md)
 

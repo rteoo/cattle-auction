@@ -422,7 +422,8 @@ def _run_single_url(
     )
     if closing is not None:
         console.print(f"  Reviewing unresolved close calls with {closing.label}.")
-        lots = closing.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume)
+        lots = closing.review(audio_path, run_dir / "closing_audio", lots, windows, resume=not no_resume,
+                              client=client, judge_prompt=(PROMPTS_DIR / "closing.txt").read_text(encoding="utf-8"))
     lots = audit_primary_prices(lots, windows)
     _done(t0)
 

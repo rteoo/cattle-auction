@@ -203,17 +203,20 @@ cattle-auction/
 │   ├── aggregator.py         ← transcript/OCR merge into overlapping windows
 │   ├── board_evidence.py     ← lot-marker filter and board checks
 │   ├── settlement.py        ← evidence-based sale and hammer-price review
+│   ├── closing_judge.py     ← per-pass LLM closing decisions with a deterministic resolver
 │   └── extractor.py          ← LLM clients, JSON parsing, merge, sanity checks
 ├── prompts/
 │   ├── extraction.txt        ← PT-BR lot extraction prompt
 │   ├── metadata.txt          ← PT-BR metadata extraction prompt
 │   ├── settlement.txt        ← PT-BR sale and hammer-price review prompt
+│   ├── closing.txt           ← PT-BR per-pass closing judge prompt
 │   └── verify.txt            ← outlier verifier for callers without settlement review
 └── tests/
     ├── test_lot_model.py     ← model validation and BR price coercion
     ├── test_extractor.py     ← response parsing, merge, sanity checks
     ├── test_board_evidence.py ← lot-marker checks and conflicting board evidence
     ├── test_settlement.py    ← sale and hammer-price evidence review
+    ├── test_closing_judge.py ← closing judge request, citations and resolver
     ├── test_aggregator.py    ← time windows and OCR/transcript merging
     ├── test_summary.py       ← summary statistics
     ├── test_batch.py         ← batch URL loading, sequential runs, reports
@@ -291,7 +294,7 @@ When changing extraction behavior, update or add tests in `tests/test_extractor.
 
 Do not make the default transcriber local-only; the repo currently optimizes the default path for fast cloud transcription.
 
-The closing pass (`--closing-transcriber`) re-transcribes only the clips around live-board closings of unresolved lots. It defaults to OpenAI `gpt-transcribe` (`pipeline/gpt_transcribe.py`), which returns no timestamps, so each clip is cut into roughly 8-second chunks at the quietest point and each chunk's text is stamped with that chunk's bounds. `parakeet` runs locally from `--parakeet-model`; `off` skips the pass. Both backends share the clip cache in `pipeline/closing_audio.py`.
+The closing pass (`--closing-transcriber`) re-transcribes only the clips around live-board closings of unresolved lots. It defaults to OpenAI `gpt-transcribe` (`pipeline/gpt_transcribe.py`), which returns no timestamps, so each clip is cut into roughly 8-second chunks at the quietest point and each chunk's text is stamped with that chunk's bounds. `parakeet` runs locally from `--parakeet-model`; `off` skips the pass. Both backends share the clip cache in `pipeline/closing_audio.py`. The CLI then has the extraction model judge every board pass of each unresolved lot (`pipeline/closing_judge.py`, `prompts/closing.txt`); judge answers are cached beside the clips. Python enforces the guarantees: an explicitly confirmed, literally cited decision, latest decisive pass wins, a later new bid voids a sale, and the price must match the board at the close. Without a client, `review_closings` keeps the regex review.
 
 ## External Tools And Costs
 

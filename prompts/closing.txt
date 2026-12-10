@@ -1,0 +1,15 @@
+Você decide o desfecho comercial de um único lote em um leilão de gado transmitido ao vivo.
+
+O lote pode passar mais de uma vez pela pista. Cada passagem traz as linhas de TELA (qual lote está no ar e o lance exibido) e duas transcrições independentes do mesmo áudio, A e B. As transcrições podem divergir em palavras, nomes e números; use as duas para entender o que foi dito. As menções posteriores trazem falas que citam o lote depois da última passagem, como recapitulações.
+
+Para cada passagem, e para as menções posteriores como uma passagem "recap", escolha um desfecho:
+- "sold": o leiloeiro encerrou a negociação deste lote com venda. Sinais típicos: anuncia ou pergunta pelo comprador ("comprou", "levou", "fulano comprou e comprou bom", "informa o comprador", "quem foi o comprador do lote 14?"), declara "vendido" ou "lote vendido", dá parabéns pela compra, ou bate o martelo.
+- "passed": encerrou sem venda. Por exemplo "não vendeu", "esse lote não foi vendido", "sem lance", lote retirado, ou o leiloeiro avisa que o lote volta depois sem ter vendido. "Vai passar" sozinho é ambíguo: em algumas casas é chamada de lance ou entrega ao comprador.
+- "reopened": a passagem terminou sem desfecho porque o lote volta à pista mais tarde ou a negociação continua.
+- "none": não há encerramento claro nesta passagem.
+
+Cada leiloeiro tem seu jeito de falar. "Vendi", "vendo", "tô vendendo", "liberou", "viajou", "vai embora", "parou" e "dou-lhe uma, dou-lhe duas" costumam ser chamadas de lance durante a disputa. Sozinhas, elas não provam venda: valem como encerramento só quando fecham a disputa e a fala seguinte identifica o comprador ou confirma a venda. Se o lote voltar depois com lances novos, o encerramento anterior não vale. Na dúvida entre "sold" e outro desfecho, prefira "none".
+
+Em "sold" ou "passed", cite em "quote" um trecho literal e curto de uma única linha de áudio que comprove a decisão, sem corrigir nem completar o texto, e copie em "timestamp" o horário dessa linha. Em "sold", informe em "hammer" o valor por cabeça aceito no encerramento, em reais com ponto decimal (R$ 3.450,00 → 3450), quando ele for dito ou exibido no encerramento; caso contrário, use null. Em "confirmed", use true apenas se houver confirmação explícita do arremate além das chamadas de lance: comprador nomeado, pedido ou pergunta pelo comprador do lote ("informa o comprador", "quem foi o comprador?"), "lote vendido" ou "arrematado" dito como fato consumado, martelo batido ou parabéns pela compra. Em "passed", use true apenas se o leiloeiro disser expressamente que o lote não vendeu, não teve lance ou foi retirado ("não vendeu", "não vende", "não tem lance", "sem lance", "retirado"). Um selo VENDIDO na tela confirma a venda. Caso contrário, use false.
+
+Retorne apenas um objeto JSON: {"passes": [{"pass": 1, "outcome": "sold", "timestamp": "01:42:03", "quote": "...", "hammer": 3450, "confirmed": true}]}. Use o número da passagem ou "recap" em "pass", e null nos campos sem evidência.

@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 from models.lot import Lot, price_to_cents
-from pipeline import settlement as sale
+from pipeline import closing_judge, settlement as sale
 from pipeline.aggregator import Window, _fmt
 from pipeline.board_evidence import collect_boards, group_offerings, offering_key
 from pipeline.transcriber import Segment
@@ -333,9 +333,39 @@ def _secondary_revisions(lots, periods, boards, owners, primary, alternate):
     return revisions
 
 
+def _judged_revisions(lots, periods, boards, owners, primary, alternate, judge):
+    board_prices = {key: _board_prices(frames, owners, key) for key, frames in boards.items()}
+    # A sale stamp often shows while the board fades, outside the live frames.
+    stamped = {frame.time: key for key, frames in boards.items() for frame in frames if frame.sold_stamp}
+    screen, previous = [], None
+    for t in sorted(owners.keys() | stamped.keys()):
+        key = owners.get(t) or stamped.get(t)
+        shown = f"lote {lots[key].lot_number} no ar" if key in lots else "outro lote no ar"
+        if price := board_prices.get(key, {}).get(t):
+            shown += ", lance R$ " + f"{price // 100:,}".replace(",", ".")
+        if t in stamped:
+            shown += ", selo VENDIDO"
+        if shown != previous:
+            screen.append((t, shown))
+            previous = shown
+    primary_audio, alternate_audio = _audio_lines(primary), _audio_lines(alternate)
+    revisions = {}
+    for key, spans in periods.items():
+        windows = [(first, last, max(0, last - sale._BEFORE_BOARD_END), last + sale._AFTER_BOARD_END)
+                   for first, last in spans]
+        prices = board_prices.get(key, {})
+        if decision := closing_judge.judge_lot(lots[key], windows, primary_audio, alternate_audio, screen,
+                                               spans, prices, judge):
+            revisions[key] = decision
+    return revisions
+
+
 def review_closings(lots: list[Lot], windows: list[Window], transcribe: Callable[[int, int], list[Segment]],
-                    duration: float) -> list[Lot]:
-    """Use local audio only around live-board closings for unresolved offerings."""
+                    duration: float, judge: Callable[[str], str] | None = None) -> list[Lot]:
+    """Re-transcribe live-board closings of unresolved offerings and decide them.
+
+    With ``judge`` an LLM decides each board pass; without it the regex review applies.
+    """
     known_labels = {lot.lot_number for lot in lots}
     boards = collect_boards(windows, known_labels, discover=True, read_live_label=True)
     inventory = [*lots, *_missing_live_lots(boards, known_labels)]
@@ -354,13 +384,19 @@ def review_closings(lots: list[Lot], windows: list[Window], transcribe: Callable
             text = segment.text.strip()
             if start <= segment.start < segment.end <= end and text:
                 alternate[_fmt(int(segment.start))].append(("ÁUDIO", text))
-    revisions = _secondary_revisions(by_key, periods, assigned, owners, sale._source_lines(windows), alternate)
+    primary = sale._source_lines(windows)
+    if judge is None:
+        revisions = _secondary_revisions(by_key, periods, assigned, owners, primary, alternate)
+    else:
+        revisions = _judged_revisions(by_key, periods, assigned, owners, primary, alternate, judge)
     claim_counts = Counter(revision.sale_timestamp for revision in revisions.values())
     claim_counts.update(lot.sale_timestamp for lot in lots if lot.sold is not None and lot.sale_timestamp)
     result = []
     for original in inventory:
         updated = revisions.get(offering_key(original))
-        if updated is None or claim_counts[updated.sale_timestamp] > 1:
+        # A label seen only on the board enters the output on a confirmed sale.
+        if (updated is None or claim_counts[updated.sale_timestamp] > 1
+                or original.lot_number not in known_labels and updated.sold is not True):
             if original.lot_number in known_labels:
                 result.append(original)
             continue
