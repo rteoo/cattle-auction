@@ -127,7 +127,7 @@ def test_v1_history_backfills_once_and_replaces_only_the_rerun(v1_history, monke
 
     categories = "SELECT lot_number, category, raw_category, standard_category, market_category FROM lots ORDER BY lot_number"
     with closing(sqlite3.connect(v1_history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("SELECT * FROM confirmed_prices ORDER BY lot_number").fetchall() == [
             (*row, 1) for row in view_before
@@ -150,6 +150,10 @@ def test_v1_history_backfills_once_and_replaces_only_the_rerun(v1_history, monke
             ("10", "vacas boiadeiras", None, "vaca magra", None),
         ]
         assert db.execute("SELECT unit_price_cents FROM confirmed_prices WHERE lot_number = '08B'").fetchone() == (325075,)
+        assert db.execute(
+            "SELECT cattle_class, cattle_condition, with_calf, aptitude FROM lots WHERE lot_number = '08B'"
+        ).fetchone() == ("vaca", "gordo", None, None)
+        assert db.execute("SELECT cattle_class FROM lots WHERE lot_number = '10'").fetchone() == ("vaca",)
 
 
 def test_failed_v1_backfill_rolls_back_schema_and_records(v1_history, monkeypatch):
@@ -170,7 +174,7 @@ def test_failed_v1_backfill_rolls_back_schema_and_records(v1_history, monkeypatc
 
     history.initialize(v1_history)
     with closing(sqlite3.connect(v1_history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
 
 
 def test_v2_history_keeps_legacy_records_and_stores_reused_labels(v1_history):

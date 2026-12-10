@@ -5,11 +5,11 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from models.cattle_classification import classify_cattle, finished_market_category
+from models.cattle_classification import CattleClassification, classify_cattle
 from models.lot import AuctionResult, price_to_cents
 
 _APPLICATION_ID = int.from_bytes(b"CAUC", "big")
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 _LOT_FIELDS = """
     video_id TEXT NOT NULL REFERENCES auctions(video_id) ON DELETE CASCADE,
@@ -71,14 +71,7 @@ def _upgrade_v1_to_v2(db: sqlite3.Connection) -> None:
     for column in ("raw_category", "standard_category", "market_category"):
         db.execute(f"ALTER TABLE lots ADD COLUMN {column} TEXT")
 
-    # V1 stored only the normalized category. Leave the missing source wording NULL.
-    db.create_function("classify_cattle", 2, classify_cattle, deterministic=True)
-    db.create_function("finished_market_category", 1, finished_market_category, deterministic=True)
-    db.execute("UPDATE lots SET standard_category = classify_cattle(category, sex) WHERE category IS NOT NULL")
-    db.execute(
-        "UPDATE lots SET market_category = finished_market_category(standard_category) "
-        "WHERE standard_category IS NOT NULL"
-    )
+    # Categories are derived when the history reaches v4.
     db.execute("PRAGMA user_version = 2")
 
 
@@ -106,6 +99,36 @@ def _upgrade_v2_to_v3(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version = 3")
 
 
+_CLASSIFICATION_COLUMNS = (
+    "cattle_class", "cattle_condition", "pregnant", "with_calf", "aptitude", "breed_group",
+)
+
+
+def _classification_values(cattle: CattleClassification) -> tuple:
+    return (cattle.standard_category, cattle.market_category, cattle.cattle_class, cattle.condition,
+            cattle.pregnant, cattle.with_calf, cattle.aptitude, cattle.breed_group)
+
+
+def _upgrade_v3_to_v4(db: sqlite3.Connection) -> None:
+    db.execute("ALTER TABLE lots ADD COLUMN weight_kg REAL")
+    for column in _CLASSIFICATION_COLUMNS:
+        db.execute(f"ALTER TABLE lots ADD COLUMN {column} {'INTEGER' if column in ('pregnant', 'with_calf') else 'TEXT'}")
+
+    # Replace the earlier flat categories with the tiered classification. Rows
+    # saved before v2 have no source wording, so their stored category is used.
+    rows = db.execute("SELECT rowid, raw_category, category, sex, age_months, breed FROM lots").fetchall()
+    updates = []
+    for rowid, raw_category, category, sex, age_months, breed in rows:
+        cattle = classify_cattle(raw_category or category, sex, age_months, breed)
+        updates.append((*_classification_values(cattle), rowid))
+    db.executemany(
+        "UPDATE lots SET standard_category = ?, market_category = ?, cattle_class = ?, cattle_condition = ?, "
+        "pregnant = ?, with_calf = ?, aptitude = ?, breed_group = ? WHERE rowid = ?",
+        updates,
+    )
+    db.execute("PRAGMA user_version = 4")
+
+
 def initialize(path: Path) -> None:
     """Create or upgrade the schema before the pipeline spends time or API credits."""
     try:
@@ -118,9 +141,10 @@ def initialize(path: Path) -> None:
             if application_id == _APPLICATION_ID:
                 if version == 1:
                     _upgrade_v1_to_v2(db)
+                if version in (1, 2):
                     _upgrade_v2_to_v3(db)
-                elif version == 2:
-                    _upgrade_v2_to_v3(db)
+                if version in (1, 2, 3):
+                    _upgrade_v3_to_v4(db)
                 elif version != _SCHEMA_VERSION:
                     raise HistoryError(f"Unsupported auction history schema version {version} in {path}.")
                 return
@@ -134,7 +158,8 @@ def initialize(path: Path) -> None:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
             _upgrade_v1_to_v2(db)
             _upgrade_v2_to_v3(db)
-    except (OSError, sqlite3.Error) as exc:
+            _upgrade_v3_to_v4(db)
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise HistoryError(f"Could not open SQLite history at {path}: {exc}") from exc
 
 
@@ -180,8 +205,10 @@ def save(path: Path, result: AuctionResult) -> None:
                     video_id, lot_number, sex, category, num_animals, age_months, breed,
                     unit_price_cents, total_price_cents, sold, timestamp_start, notes,
                     sale_timestamp, raw_price, price_basis, price_needs_review, price_timestamp,
-                    raw_category, standard_category, market_category, offering_index, bid_received
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_category, offering_index, bid_received, weight_kg,
+                    standard_category, market_category, cattle_class, cattle_condition,
+                    pregnant, with_calf, aptitude, breed_group
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     (result.video_id, lot.lot_number, lot.sex, lot.category, lot.num_animals,
@@ -189,8 +216,8 @@ def save(path: Path, result: AuctionResult) -> None:
                      price_to_cents(lot.total_price) if lot.sold is True else None,
                      lot.sold, lot.timestamp_start, lot.notes,
                      lot.sale_timestamp, lot.raw_price, lot.price_basis, lot.price_needs_review,
-                     lot.price_timestamp, lot.raw_category, lot.standard_category, lot.market_category,
-                     lot.offering_index, lot.bid_received)
+                     lot.price_timestamp, lot.raw_category, lot.offering_index, lot.bid_received,
+                     lot.weight_kg, *_classification_values(lot.classification))
                     for lot in result.lots
                 ),
             )

@@ -236,6 +236,7 @@ class Lot(BaseModel):
     category: str | None = None
     num_animals: int | None = Field(default=None, gt=0)
     age_months: int | None = None
+    weight_kg: float | None = None  # average live weight per head
     breed: str | None = None
     unit_price: float | None = None
     total_price: float | None = None
@@ -253,6 +254,7 @@ Important invariants:
 
 - Only `lot_number` is required. Legacy nonnegative integer labels validate as strings. Preserve case, leading zeros, and suffixes for labels supplied as strings.
 - `category` is normalized for common plurals such as `garrotes -> garrote`.
+- `classification`, `standard_category` and `market_category` are derived, read-only fields. `models/cattle_classification.py` owns the tiers.
 - BRL parsing uses cents and recognizes strings such as `"3.100"` and `"1.800,50"`. Numeric amounts keep their magnitude.
 - `sold=True` means arrematado, `sold=False` means unsold or withdrawn, and `sold=None` means unknown.
 

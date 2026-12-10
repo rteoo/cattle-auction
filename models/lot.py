@@ -4,12 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator
 
-from models.cattle_classification import (
-    CattleCategory,
-    MarketCategory,
-    classify_cattle,
-    finished_market_category,
-)
+from models.cattle_classification import CattleClassification, MarketCategory, classify_cattle
 
 
 _CATEGORY_PLURAL_MAP = {
@@ -97,6 +92,7 @@ class Lot(BaseModel):
     raw_category: str | None = None  # wording copied from an auction evidence line
     num_animals: int | None = Field(default=None, gt=0)
     age_months: int | None = None
+    weight_kg: float | None = Field(default=None, gt=0)  # average live weight per head
     breed: str | None = None
     unit_price: float | None = None
     total_price: float | None = None
@@ -112,15 +108,22 @@ class Lot(BaseModel):
 
     @computed_field
     @property
-    def standard_category(self) -> CattleCategory | None:
-        """Auction reporting category derived from the recorded description and sex."""
-        return classify_cattle(self.raw_category or self.category, self.sex)
+    def classification(self) -> CattleClassification:
+        """Tiered classification derived from the recorded description and attributes."""
+        return classify_cattle(self.raw_category or self.category, self.sex, self.age_months,
+                               self.breed, self.weight_kg)
+
+    @computed_field
+    @property
+    def standard_category(self) -> str | None:
+        """Auction reporting category derived from the classification tiers."""
+        return self.classification.standard_category
 
     @computed_field
     @property
     def market_category(self) -> MarketCategory | None:
         """Finished cattle category, independent of price comparability."""
-        return finished_market_category(self.standard_category)
+        return self.classification.market_category
 
     @field_validator("lot_number", mode="before")
     @classmethod
