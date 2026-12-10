@@ -8,6 +8,7 @@ from pathlib import Path
 
 from models.lot import Lot
 from pipeline.aggregator import aggregate
+from pipeline.board_evidence import offering_key
 from pipeline.checkpoint import write_json
 from pipeline.closing_review import audit_primary_prices
 from pipeline.parakeet import Parakeet
@@ -44,10 +45,11 @@ def main(argv=None):
     revised = audit_primary_prices(revised, windows)
     output.parent.mkdir(parents=True, exist_ok=True)
     write_json(output, [lot.model_dump() for lot in revised])
-    updates = [(a, b) for a, b in zip(original, revised, strict=True) if a.sold is None and b.sold is not None]
-    stats = {"new_sales": sum(b.sold is True for _, b in updates),
-             "new_unsold": sum(b.sold is False for _, b in updates),
-             "new_sales_with_price": sum(b.sold is True and b.unit_price is not None for _, b in updates),
+    prior = {offering_key(lot): lot.sold for lot in original}
+    updates = [lot for lot in revised if prior.get(offering_key(lot)) is None and lot.sold is not None]
+    stats = {"new_sales": sum(lot.sold is True for lot in updates),
+             "new_unsold": sum(lot.sold is False for lot in updates),
+             "new_sales_with_price": sum(lot.sold is True and lot.unit_price is not None for lot in updates),
              "elapsed_seconds": round(time.perf_counter() - started, 2)}
     write_json(args.output_dir / "summary.json", stats)
     print(json.dumps(stats, indent=2))

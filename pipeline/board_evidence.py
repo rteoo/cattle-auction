@@ -11,8 +11,17 @@ from pipeline.aggregator import Window
 from pipeline.settlement import _seconds, _source_lines
 
 _MONEY = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?")
-_PER_HEAD_HEADERS = {"VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA"}
-_ANIMAL = r"bezerr[a0o]s?|garr[0o]tes?|n[0o]vilh[a0o]s?|vacas?|b[0o]is?|t[0o]ur[0o]s?"
+# Broadcasters truncate the heading ("PRECO POR ANIM") or glue the currency
+# to it ("VALORPORANIMALRS"), and OCR damages a letter or two ("VALGRPORANMAL").
+_PER_HEAD_HEADINGS = ("VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA")
+_MIN_HEADING = 11
+# OCR commonly reads the R$ sign as RS; both prefix an amount or stand alone.
+_CURRENCY = re.compile(r"^R\s*[$S]\s*(.*)$")
+_GRID_LABEL = re.compile(r"[A-Za-z]?\d{1,4}[A-Za-z]?")
+_DECIMAL = re.compile(r"(?<![\d.,])\d{1,3}(?:\.\d{3})*,\d{2}(?![\d,])")
+_MIN_HEAD_PRICE = 10_000
+_DOTTED_CENTS = re.compile(r"\d{1,3}(?:\.\d{3})+\.\d{2}")
+_ANIMAL = r"bezerr[a0o]s?|garr[0o]tes?|n[0o]vilh[a0o]s?|vacas?|b[0o]is?|t[0o]ur[0o]s?|mach[0o]s?|f[eê]meas?"
 # Compressed OCR joins category, breed and age. Allow a known breed prefix
 # or the ambiguous P. marker where words would normally be separated by a space.
 _JOINED_BREED = r"nel[0o]r(?:e|ad)|gir[0o]land|hers[0o]land|cruzament[0o]|cruzad|mesti[çc]|jersey|angus|brahman|simental|tabapu"
@@ -22,12 +31,14 @@ _INLINE_DESCRIPTION = re.compile(
     rf"^l[0o]te\s*[:#]?\s*(\S+?(?: [a-z])?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}){_DETAIL_SUFFIX}.*)$",
     re.I,
 )
+_CALCULATOR_ROW = re.compile(rf"^l[0o]te\s*(\S+?)\s*[-–]\s*(\d{{1,4}}\s*(?:{_ANIMAL}).*)$", re.I)
 _CALCULATOR_RATE = re.compile(r"^VALOR\s*(KG|@)\s*:?\s*(.*)$", re.I)
 _CALCULATOR_AMOUNT = re.compile(r"(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d+[,.]\d{2})")
 _BOARD_WEIGHT = re.compile(r"(?<!\d)(\d{2,4})\s*KG\b", re.I)
 _CATEGORIES = {
     "bezerras": "bezerra", "bezerros": "bezerro", "garrotes": "garrote", "novilhas": "novilha",
     "novilhos": "novilho", "vacas": "vaca", "bois": "boi", "touros": "touro",
+    "machos": "macho", "femea": "fêmea", "femeas": "fêmea", "fêmeas": "fêmea",
 }
 _FEMALE = {"bezerra", "novilha", "vaca"}
 _MALE = {"bezerro", "garrote", "novilho", "boi", "touro"}
@@ -102,6 +113,32 @@ def _letters(token: str) -> str:
     return "".join(char for char in plain if char.isalpha())
 
 
+def _edit_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, char in enumerate(a, 1):
+        current = [i]
+        for j, other in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (char != other)))
+        previous = current
+    return previous[-1]
+
+
+def _per_head_heading(token: str) -> bool:
+    letters = _letters(token)
+    if len(letters) < _MIN_HEADING:
+        return False
+    for heading in _PER_HEAD_HEADINGS:
+        # Compare against the printed length, so a truncated heading or a glued currency still counts.
+        target = heading[:len(letters)]
+        candidate = letters[:len(heading)]
+        if _edit_distance(candidate, target) <= (1 if len(target) < 13 else 2):
+            return True
+        # A dropped letter shortens the read; also compare with the suffix trimmed.
+        if _edit_distance(letters[:len(heading) - 1], heading) <= 2:
+            return True
+    return False
+
+
 def _calculator_amount(token: str) -> int | None:
     text = token.removeprefix("R$").strip()
     return price_to_cents(text) if _CALCULATOR_AMOUNT.fullmatch(text) else None
@@ -133,15 +170,44 @@ def _calculator_head_price(tokens: list[str], index: int, description: str) -> i
     return None
 
 
+def _grid_head_price(tokens: list[str], amounts: set[int]) -> int | None:
+    """Accept a grid board's single amount as per head when weight times both rates reproduces it."""
+    decimals = {price_to_cents(value) for token in tokens for value in _DECIMAL.findall(token)}
+    weights = {int(token) for token in tokens if re.fullmatch(r"\d{2,4}", token)}
+
+    def reconciles(price):
+        rates = decimals - {price}
+        per_kg = any(2 * abs(rate * weight - price) <= weight for rate in rates for weight in weights)
+        # Arroba weights are printed with two decimals, so allow that rounding.
+        per_arroba = any(abs(rate * arrobas / 100 - price) <= rate * 0.006 + 1
+                         for rate in rates for arrobas in rates if arrobas < 10_000 and rate > arrobas)
+        return per_kg and per_arroba
+
+    matches = [price for price in amounts if reconciles(price)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _grid_label(fields: list[str], skipped: set[int], offset: int, price: int | None) -> str | None:
+    """Read the first label-shaped value after the LOTE heading, past other headings and values."""
+    for i, token in enumerate(fields, offset):
+        if i in skipped or ":" in token or _CURRENCY.fullmatch(token) or _BOARD_DESCRIPTION.match(token):
+            continue
+        if _GRID_LABEL.fullmatch(token) and not (price and token.isdecimal() and price_to_cents(token) == price):
+            return token
+    return None
+
+
 def _board(time: int, text: str, labels, *, discover: bool = False, read_live_label: bool = False) -> Board | None:
     tokens = [token.strip() for token in text.split("|")]
     headings = {_letters(token) for token in tokens}
-    per_head = bool(headings & _PER_HEAD_HEADERS)
+    per_head_tokens = [token for token in tokens if _per_head_heading(token)]
+    per_head = bool(per_head_tokens)
     amounts = set()
     currency_positions = set()
     for i, token in enumerate(tokens):
-        amount = token[2:].strip() if token.startswith("R$") else ""
-        if token == "R$" and i + 1 < len(tokens):
+        currency = _CURRENCY.fullmatch(token)
+        amount = currency[1].strip() if currency else ""
+        if currency and not amount and i + 1 < len(tokens):
             amount = tokens[i + 1]
             if _MONEY.fullmatch(amount):
                 currency_positions.add(i + 1)
@@ -149,10 +215,27 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
             value = price_to_cents(amount)
             if value:
                 amounts.add(value)
+    # A heading such as VALORPORANIMALR$ marks its bare amount as the per-head
+    # value; R$-prefixed tokens on that board are the calculator's rates.
+    glued_heading = any(re.search(r"R\s*[$S]\s*:?$", token, re.I) for token in per_head_tokens)
+    # OCR can print the decimal comma as a dot ("5.300.00"); two final digits are centavos.
+    bare = {price_to_cents(re.sub(r"\.(\d{2})$", r",\1", token) if _DOTTED_CENTS.fullmatch(token) else token)
+            for token in tokens if "." in token and (_MONEY.fullmatch(token) or _DOTTED_CENTS.fullmatch(token))}
+    if glued_heading:
+        # Never fall back to the rate tokens: abstain when no bare amount was read.
+        amounts, currency_positions = bare, set()
+    currency_marked = bool(currency_positions or amounts) or glued_heading
 
     inline = [(i, *match.groups()) for i, token in enumerate(tokens)
               if (match := _INLINE_DESCRIPTION.fullmatch(token)) and (discover or match[1] in labels)]
     calculator_price = None
+    if read_live_label and not inline and not per_head and "VALORKG" in headings:
+        # OCR often joins the animal category to a damaged breed or calf
+        # description. Keep the printed label only if the weight and both
+        # calculator rates independently reconcile to this row's adjacent bid.
+        inline = [(i, *match.groups()) for i, token in enumerate(tokens)
+                  if (match := _CALCULATOR_ROW.fullmatch(token)) and (discover or match[1] in labels)
+                  and _calculator_head_price(tokens, i, match[2])]
     if len(inline) == 1:
         index, label, desc = inline[0]
         try:
@@ -169,23 +252,36 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
         fields = tokens[header + 1:]
         ids = {token for i, token in enumerate(tokens) if i > header and i not in currency_positions
                and token in labels}
-        if read_live_label and per_head and fields and re.fullmatch(r"\d+(?:[A-Za-z]|[./-][A-Za-z0-9]+)?", fields[0]):
-            ids.add(fields[0])
+        # Some OCR layouts put the amount before the isolated currency symbol.
+        if not amounts and currency_marked:
+            amounts = {price_to_cents(token) for token in tokens
+                       if "." in token and _MONEY.fullmatch(token)}
+        if not per_head and "VALORKG" in headings:
+            calculator_price = _grid_head_price(tokens, {a for a in amounts if a >= _MIN_HEAD_PRICE})
+            if calculator_price:
+                amounts = {calculator_price}
+        if read_live_label and not ids and (per_head or calculator_price):
+            board_price = calculator_price or (next(iter(amounts)) if len(amounts) == 1 else None)
+            if label := _grid_label(fields, currency_positions, header + 1, board_price):
+                ids.add(label)
         if len(ids) != 1:
             return None
         label = ids.pop()
+        amounts.discard(price_to_cents(label) if _MONEY.fullmatch(label) else None)
         details = next((m for token in fields if (m := _BOARD_DESCRIPTION.match(token))), None)
 
-    # Some OCR layouts put the amount before the isolated currency symbol.
-    if not amounts and "R$" in tokens:
+    if not amounts and currency_marked:
         amounts = {price_to_cents(token) for token in tokens
                    if token != label and "." in token and _MONEY.fullmatch(token)}
-    price = next(iter(amounts)) if per_head and len(amounts) == 1 else calculator_price
+    # Per-kg rates printed beside the bid are far below any per-head cattle price.
+    head_amounts = {amount for amount in amounts if amount >= _MIN_HEAD_PRICE}
+    price = next(iter(head_amounts)) if per_head and len(head_amounts) == 1 else calculator_price
     quantity = int(details[1]) if details else None
     # The zero/O correction belongs to the controlled vocabulary, never the printed label.
     word = details[2].casefold().replace("0", "o") if details else None
     category = _CATEGORIES.get(word, word)
-    live = per_head or any(heading.startswith(("VALORKG", "VALORPORQUILO")) for heading in headings)
+    live = per_head or calculator_price is not None or any(
+        heading.startswith(("VALORKG", "VALORPORQUILO")) for heading in headings)
     return Board(time, label, price, quantity, category, live, "VENDIDO" in {token.upper() for token in tokens})
 
 
