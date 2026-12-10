@@ -15,9 +15,9 @@ SPANS = [(5700, 5800), (6050, 6125)]
 PRICES = {5790: 360000, 6100: 345000, 6120: 345000}
 
 
-def _answer(*passes, confirmed=True):
-    return {"passes": [{**dict(zip(("pass", "outcome", "timestamp", "quote", "hammer"), p)), "confirmed": confirmed}
-                       for p in passes]}
+def _answer(*passes, confirmed=True, buyer=True):
+    return {"passes": [{**dict(zip(("pass", "outcome", "timestamp", "quote", "hammer"), p)),
+                        "confirmed": confirmed, "buyer": buyer} for p in passes]}
 
 
 def test_latest_definitive_pass_wins_with_board_corroborated_hammer():
@@ -96,3 +96,30 @@ def test_no_sale_without_explicit_confirmation_is_not_counted():
     shown = [*SHOWN, (7220, "Então vai passar.")]
     assert resolve(LOT, _answer(("recap", "passed", "02:00:20", "Então vai passar", None), confirmed=False),
                    shown, SPANS, PRICES) is None
+
+
+def test_sale_without_an_identified_buyer_or_stamp_is_not_counted():
+    shown = [*SHOWN, (13699, "Vou vender, vai viajar para o 4,900.")]
+    assert resolve(LOT, _answer(("recap", "sold", "03:48:19", "vai viajar para o 4,900", 4900), buyer=False),
+                   shown, SPANS, PRICES) is None
+
+
+def test_citation_tolerates_one_misspelled_word_in_eight_but_not_a_paraphrase():
+    from pipeline.closing_judge import _cited
+    shown = [(3198, "Companhia de rodeio Neto Araqueto, comprou e comprou bom, hein?")]
+    assert _cited("Companhia de rodeio Neto Araquinto, comprou e comprou bom", 3198, shown)
+    assert not _cited("Neto Araquinto comprou", 3198, shown)
+    assert not _cited("Companhia de rodeio Fazenda Boa Vista, levou e levou bem", 3198, shown)
+
+
+@pytest.mark.parametrize("quote", ["Uma, duas e foi vendido.", "Cinco setecentos, arrematado"])
+def test_sale_stated_as_done_counts_without_a_named_buyer(quote):
+    shown = [*SHOWN, (6123, quote)]
+    lot = resolve(LOT, _answer((2, "sold", "01:42:03", quote, 3450), buyer=False), shown, SPANS, PRICES)
+    assert lot.sold is True
+
+
+def test_chant_containing_vendido_is_not_a_completed_sale():
+    shown = [*SHOWN, (6123, "O vendido vai viajar por quatro novecentos.")]
+    assert resolve(LOT, _answer((2, "sold", "01:42:03", "O vendido vai viajar por quatro novecentos", 3450),
+                                buyer=False), shown, SPANS, PRICES) is None
