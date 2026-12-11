@@ -13,18 +13,20 @@ from pipeline.settlement import _seconds, _source_lines
 _MONEY = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?")
 # Broadcasters truncate the heading ("PRECO POR ANIM") or glue the currency
 # to it ("VALORPORANIMALRS"), and OCR damages a letter or two ("VALGRPORANMAL").
-_PER_HEAD_HEADINGS = ("VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA")
+_PER_HEAD_HEADINGS = ("VALORPORANIMAL", "PRECOPORANIMAL", "VALORPORCABECA", "PRECOPORCABECA",
+                      "AVISTAPORANIMAL")
 _MIN_HEADING = 11
 # OCR commonly reads the R$ sign as RS; both prefix an amount or stand alone.
 _CURRENCY = re.compile(r"^R\s*[$S]\s*(.*)$")
 _GRID_LABEL = re.compile(r"[A-Za-z]?\d{1,4}[A-Za-z]?")
+_CENTS_AMOUNT = re.compile(r"\d+(?:\.\d{3})*,\d{2}")
 _DECIMAL = re.compile(r"(?<![\d.,])\d{1,3}(?:\.\d{3})*,\d{2}(?![\d,])")
 _MIN_HEAD_PRICE = 10_000
 _DOTTED_CENTS = re.compile(r"\d{1,3}(?:\.\d{3})+\.\d{2}")
 _ANIMAL = r"bezerr[a0o]s?|garr[0o]tes?|n[0o]vilh[a0o]s?|vacas?|b[0o]is?|t[0o]ur[0o]s?|mach[0o]s?|f[eê]meas?"
 # Compressed OCR joins category, breed and age. Allow a known breed prefix
 # or the ambiguous P. marker where words would normally be separated by a space.
-_JOINED_BREED = r"nel[0o]r(?:e|ad)|gir[0o]land|hers[0o]land|cruzament[0o]|cruzad|mesti[çc]|jersey|angus|brahman|simental|tabapu"
+_JOINED_BREED = r"nel[0o]r(?:e|ad)|anel[0o]rad|aberdeen|gir[0o]land|hers[0o]land|cruzament[0o]|cruzad|mesti[çc]|jersey|angus|brahman|simental|tabapu"
 _DETAIL_SUFFIX = rf"(?:\s*P\.)?(?=$|[\W\d_]|{_JOINED_BREED})"
 _BOARD_DESCRIPTION = re.compile(rf"^(\d{{1,4}})\s*({_ANIMAL}){_DETAIL_SUFFIX}", re.I)
 _INLINE_DESCRIPTION = re.compile(
@@ -204,13 +206,20 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
     per_head = bool(per_head_tokens)
     amounts = set()
     currency_positions = set()
+    cents_positions = [i for i, token in enumerate(tokens) if _CENTS_AMOUNT.fullmatch(token)]
     for i, token in enumerate(tokens):
         currency = _CURRENCY.fullmatch(token)
         amount = currency[1].strip() if currency else ""
         if currency and not amount and i + 1 < len(tokens):
-            amount = tokens[i + 1]
+            position = i + 1
+            # A small sign printed above the price box can be read before the
+            # LOTE column's value. Prefer the board's only amount with centavos
+            # over a whole number that may be the lot label.
+            if tokens[position].isdecimal() and len(cents_positions) == 1:
+                position = cents_positions[0]
+            amount = tokens[position]
             if _MONEY.fullmatch(amount):
-                currency_positions.add(i + 1)
+                currency_positions.add(position)
         if _MONEY.fullmatch(amount):
             value = price_to_cents(amount)
             if value:
@@ -224,6 +233,10 @@ def _board(time: int, text: str, labels, *, discover: bool = False, read_live_la
     if glued_heading:
         # Never fall back to the rate tokens: abstain when no bare amount was read.
         amounts, currency_positions = bare, set()
+    if per_head and amounts and max(amounts) < _MIN_HEAD_PRICE and not glued_heading:
+        # A per-kg rate can carry the board's only currency sign while the
+        # per-head amount beside "A VISTA POR ANIMAL" is printed bare.
+        amounts = bare
     currency_marked = bool(currency_positions or amounts) or glued_heading
 
     inline = [(i, *match.groups()) for i, token in enumerate(tokens)

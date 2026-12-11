@@ -192,3 +192,21 @@ def test_unresolved_spoken_label_folds_into_its_padded_board_offering():
     checked = finalize_board_evidence(lots, [window])
     # A stated outcome is never discarded, and a label with no board twin stays.
     assert set(checked) == {"018", "21", "33"}
+
+
+def test_small_currency_sign_read_before_the_label_does_not_price_the_label():
+    # The sign above the price box is read before the LOTE column's value.
+    line = ("06 | LOTE | VALORPORANIMAL | R$ | 70 | QUANTIDADE/DESCRICAO | 3170,00 | 01MACHO | "
+            "SIROTTOLEILOES-RodoviaSP-310")
+    assert _live(line) == ("70", 317000, 1, "macho")
+    assert _live(line, {"70", "06"}) == ("70", 317000, 1, "macho")
+    idle = "LOTE | VALORPORANIMAL | QUANTIDADE/DESCRICAO | R$ | 104 | 02FEMEAS | 0,00"
+    assert _live(idle, {"104"}) == ("104", None, 2, "fêmea")
+
+
+def test_cash_per_head_heading_reads_bare_amount_beside_a_per_kg_rate():
+    line = ("R$20,52 | LOTE | 08 | VALOR | 61BEZERROSABERDEEN249KG | DOQUILO | 5.110 | "
+            "85KMDECUIABASENTIDOCACERES | LANCESECADASTROS | AVISTA PORANIMAL | (65)9.9958-8228")
+    assert _live(line) == ("08", 511000, 61, "bezerro")
+    # Without a readable per-head amount the per-kg rate must not stand in for it.
+    assert _live(line.replace(" | 5.110", "")) == ("08", None, 61, "bezerro")
