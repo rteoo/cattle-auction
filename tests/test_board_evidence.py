@@ -162,6 +162,15 @@ def test_grid_label_skips_farm_name_and_price_after_heading():
         "400", 610000, 3, "bezerra")
 
 
+def test_grid_label_never_reads_the_value_printed_under_the_weight_heading():
+    # The farm column is unreadable here, so the first label-shaped token is the weight.
+    line = ("LOTE: | VALORPORANIMAL | 30BEZERRA(S)NELORE8meSeS | PESO | 175 | R$ 2.820,00 | 04 | KG: | 5,83 | "
+            "SANTA PE | OBS: | NOVA CRIXAS MediaPeso:175.Kg (5.839)")
+    assert not _live(line)
+    # A label printed before the weight column is still read.
+    assert _live(line.replace("LOTE: | ", "LOTE: | 100 | ", 1))[0] == "100"
+
+
 def test_calculator_grid_requires_weight_and_both_rates_to_reconcile():
     line = ("LOTE: | QTDE: | Peso KG: | Peso@: | ValorKG: | Valor@: | R$3.300,00 | LEILOES | 24 | 16M | 198 | "
             "6,60 | R$16,67 | R$500,00")
