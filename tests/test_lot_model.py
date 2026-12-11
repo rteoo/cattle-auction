@@ -286,6 +286,15 @@ class TestRequiredFields:
         with pytest.raises(ValidationError):
             Lot(**fields)
 
+    @pytest.mark.parametrize("label", ["L", "E", "SN", "SM", "FO"])
+    def test_short_capital_letter_labels_are_lot_identities(self, label):
+        assert Lot(lot_number=label).lot_number == label
+
+    @pytest.mark.parametrize("label", ["O", "I", "LOTE", "nelore", "sn", "N/A", ""])
+    def test_words_and_digit_lookalikes_are_not_lot_identities(self, label):
+        with pytest.raises(ValidationError):
+            Lot(lot_number=label)
+
     def test_optional_fields_default_to_none(self):
         lot = Lot(lot_number=1, sex="macho", category="bezerro", num_animals=5, breed="Nelore")
         assert lot.age_months is None

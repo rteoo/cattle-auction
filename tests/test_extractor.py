@@ -138,6 +138,10 @@ class TestParseResponse:
         with pytest.raises(ValueError, match="row 1: invalid lot_number"):
             _parse_response(raw)
 
+    def test_letter_labelled_lot_does_not_fail_the_window(self):
+        raw = '{"lots":[{"lot_number":"11","sold":true},{"lot_number":"L","num_animals":10,"sold":true}]}'
+        assert [lot.lot_number for lot in _parse_response(raw)] == ["11", "L"]
+
     def test_schema_response_accepts_provisionally_identified_lot(self):
         (lot,) = _parse_response('{"lots":[{"lot_number":0,"num_animals":null}]}')
         assert lot.lot_number == "0"
