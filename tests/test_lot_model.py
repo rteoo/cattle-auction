@@ -303,3 +303,9 @@ class TestRequiredFields:
         assert lot.sold is None
         assert lot.timestamp_start is None
         assert lot.notes is None
+
+
+@pytest.mark.parametrize("field", ["timestamp_start", "sale_timestamp", "price_timestamp"])
+def test_bracketed_evidence_marker_is_unwrapped_to_a_timestamp(field):
+    assert getattr(Lot(lot_number="01", **{field: "[00:46:59]"}), field) == "00:46:59"
+    assert getattr(Lot(lot_number="01", **{field: "00:46:59"}), field) == "00:46:59"

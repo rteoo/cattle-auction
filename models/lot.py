@@ -133,6 +133,14 @@ class Lot(BaseModel):
     def validate_lot_number(cls, value):
         return normalize_lot_number(value)
 
+    @field_validator("timestamp_start", "sale_timestamp", "price_timestamp", mode="before")
+    @classmethod
+    def unwrap_evidence_timestamp(cls, value):
+        # Models sometimes copy the evidence line's "[HH:MM:SS]" marker verbatim.
+        if isinstance(value, str) and (match := re.fullmatch(r"\s*\[\s*(\d{2,}:\d{2}:\d{2})\s*\]\s*", value)):
+            return match[1]
+        return value
+
     @field_validator("category", mode="before")
     @classmethod
     def normalize_category(cls, v):
