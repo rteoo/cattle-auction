@@ -19,6 +19,8 @@ _MIN_HEADING = 11
 # OCR commonly reads the R$ sign as RS; both prefix an amount or stand alone.
 _CURRENCY = re.compile(r"^R\s*[$S]\s*(.*)$")
 _GRID_LABEL = re.compile(r"[A-Za-z]?\d{1,4}[A-Za-z]?")
+# Whatever a board prints after a weight heading (PESO, PESO KG:) is the animals' weight.
+_WEIGHT_HEADINGS = {"PESO", "PESOKG", "KG"}
 _CENTS_AMOUNT = re.compile(r"\d+(?:\.\d{3})*,\d{2}")
 _DECIMAL = re.compile(r"(?<![\d.,])\d{1,3}(?:\.\d{3})*,\d{2}(?![\d,])")
 _MIN_HEAD_PRICE = 10_000
@@ -191,11 +193,15 @@ def _grid_head_price(tokens: list[str], amounts: set[int]) -> int | None:
 
 def _grid_label(fields: list[str], skipped: set[int], offset: int, price: int | None) -> str | None:
     """Read the first label-shaped value after the LOTE heading, past other headings and values."""
+    after_weight_heading = False
     for i, token in enumerate(fields, offset):
+        under_weight_heading, after_weight_heading = after_weight_heading, _letters(token) in _WEIGHT_HEADINGS
         if i in skipped or ":" in token or _CURRENCY.fullmatch(token) or _BOARD_DESCRIPTION.match(token):
             continue
         if _GRID_LABEL.fullmatch(token) and not (price and token.isdecimal() and price_to_cents(token) == price):
-            return token
+            # The value under a weight heading is the weight. A board that prints no label
+            # before it has none to read, so abstain rather than file the lot under its weight.
+            return None if under_weight_heading else token
     return None
 
 
