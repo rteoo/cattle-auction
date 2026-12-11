@@ -92,22 +92,34 @@ def _closing_price(hammer, at: int, prices: dict[int, int]):
     return sale._stable_board_quote(prices, at)
 
 
+def _bids_before(at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> list[tuple[int, int]]:
+    """Board quotes of the pass that holds the close, up to just after it."""
+    span = next((s for s in reversed(spans) if s[0] <= at <= s[1] + sale._AFTER_BOARD_END), None)
+    if span is None:
+        return []
+    return sorted((t, c) for t, c in prices.items() if c > 0 and span[0] <= t <= min(span[1], at + _PRICE_AFTER))
+
+
+def _bids_rose(at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> bool:
+    """Whether live bids climbed during the pass, as opposed to a zero board or the seller's ask on display."""
+    quotes = _bids_before(at, spans, prices)
+    return bool(quotes) and any(c < quotes[-1][1] for _, c in quotes)
+
+
 def _board_confirms(hammer, at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> bool:
-    """Whether bids on the board rose to the hammer by the close, as opposed to the seller's ask on display."""
+    """Whether the board bids rose to exactly the hammer by the close."""
     if not isinstance(hammer, (int, float)) or isinstance(hammer, bool) or hammer <= 0:
         return False
     cents = price_to_cents(hammer)
-    span = next((s for s in reversed(spans) if s[0] <= at <= s[1] + sale._AFTER_BOARD_END), None)
-    if span is None:
-        return False
-    quotes = sorted((t, c) for t, c in prices.items() if span[0] <= t <= min(span[1], at + _PRICE_AFTER))
+    quotes = _bids_before(at, spans, prices)
     reached = [i for i, (t, c) in enumerate(quotes) if c == cents and t >= at - _PRICE_BEFORE]
     return bool(reached) and any(c < cents for _, c in quotes[:reached[-1]])
 
 
 def _is_statement(quote: str) -> bool:
     # A lone name ("Beto") is a ring assistant being called, not an announced buyer.
-    return len(_words(quote).split()) > 1 or bool(_COMPLETED_SALE.search(quote))
+    return (len(_words(quote).split()) > 1 or bool(_COMPLETED_SALE.search(quote))
+            or bool(sale._CONGRATULATIONS.search(quote)))
 
 
 def resolve(lot: Lot, answer: dict, shown: list[tuple[int, str]], spans: list[tuple[int, int]],
@@ -126,12 +138,14 @@ def resolve(lot: Lot, answer: dict, shown: list[tuple[int, str]], spans: list[tu
         if sold:
             # A sale needs its buyer named, called for or congratulated, or a sale stamp, with an
             # explicit confirmation: chant phrases ("vendi", "viajou", "vendemos") recur through bidding
-            # and an ask that nobody took. Without a buyer, a closing call counts only when the board
-            # shows bids rising to the stated hammer; a past-tense amount then needs no confirmation.
-            backed = _board_confirms(item.get("hammer"), at, spans, prices)
+            # and an ask that nobody took. Without a buyer, a completed-sale statement counts only when
+            # live bids climbed on the board, and a past-tense amount only when they reached that
+            # amount, which then needs no confirmation.
             named = item.get("confirmed") is True and item.get("buyer") is True and _is_statement(quote)
-            closed = (item.get("confirmed") is True and _COMPLETED_SALE.search(quote)) or _PAST_HAMMER.search(quote)
-            if not (named or backed and closed):
+            completed = (item.get("confirmed") is True and _COMPLETED_SALE.search(quote)
+                         and _bids_rose(at, spans, prices))
+            past = _PAST_HAMMER.search(quote) and _board_confirms(item.get("hammer"), at, spans, prices)
+            if not (named or completed or past):
                 continue
         elif item.get("confirmed") is not True:
             continue

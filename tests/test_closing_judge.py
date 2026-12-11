@@ -163,3 +163,18 @@ def test_past_tense_hammer_is_void_when_bidding_resumed_on_the_board():
     prices = {6060: 340000, 6090: 345000, 6120: 350000}
     assert resolve(LOT, _answer((2, "sold", "01:41:40", "Viajou em 3.450.", 3450), confirmed=False, buyer=False),
                    shown, SPANS, prices) is None
+
+
+def test_one_word_congratulation_is_a_buyer_signal_unlike_a_lone_name():
+    shown = [*SHOWN, (6123, "Parabéns.")]
+    lot = resolve(LOT, _answer((2, "sold", "01:42:03", "Parabéns", 3450)), shown, SPANS, PRICES)
+    assert lot.sold is True
+
+
+def test_completed_sale_counts_when_bids_rose_even_if_the_hammer_is_off_the_board():
+    shown = [*SHOWN, (6123, "Uma, duas e foi vendido.")]
+    answer = _answer((2, "sold", "01:42:03", "Uma, duas e foi vendido.", 3500), buyer=False)
+    lot = resolve(LOT, answer, shown, SPANS, PRICES)
+    assert lot.sold is True and lot.unit_price is None and lot.price_needs_review
+    for prices in ({}, ASK_ONLY):
+        assert resolve(LOT, answer, shown, SPANS, prices) is None
