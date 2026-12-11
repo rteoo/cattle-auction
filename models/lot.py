@@ -66,6 +66,9 @@ def coerce_price_value(value: object) -> float | None:
 
 
 _LOT_LABEL = re.compile(r"(?=[A-Za-z0-9./-]*[0-9])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*(?: [A-Za-z])?\Z")
+# Some auctions name lots with short capitals ("L", "SN"). Longer or lowercase
+# letter runs are words, and a lone O or I is usually OCR for 0 or 1.
+_LETTER_LOT_LABEL = re.compile(r"(?![OI]\Z)[A-Z]{1,3}\Z")
 
 
 def normalize_lot_number(value: object) -> str:
@@ -73,9 +76,9 @@ def normalize_lot_number(value: object) -> str:
         value = str(value)  # Legacy checkpoints used integers.
     if isinstance(value, str):
         label = value.strip()
-        if len(label) <= 32 and _LOT_LABEL.fullmatch(label):
+        if len(label) <= 32 and (_LOT_LABEL.fullmatch(label) or _LETTER_LOT_LABEL.fullmatch(label)):
             return label
-    raise ValueError("expected a lot label containing digits")
+    raise ValueError("expected a lot label with digits or up to three capital letters")
 
 
 def lot_number_sort_key(label: str) -> tuple:
