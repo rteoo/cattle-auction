@@ -25,6 +25,8 @@ _MAX_LATER_MENTIONS = 8
 # A sale stated as done, as opposed to chant such as "vou vender, vai viajar".
 _COMPLETED_SALE = re.compile(
     r"\b(?:foi\s+vendid[oa]s?|arrematad[oa]s?|arrematou|lote\s+vendido|vendid[oa]s?\s*[.!]?\s*$)", re.I)
+# Houses also close in the past tense with the amount ("viajou em 2.550", "se foi em 3.320 reais").
+_PAST_HAMMER = re.compile(r"\b(?:vendi|viajou|se\s+foi|isso\s+foi|foi)\s+em\b", re.I)
 
 
 def _words(text: str) -> str:
@@ -90,6 +92,36 @@ def _closing_price(hammer, at: int, prices: dict[int, int]):
     return sale._stable_board_quote(prices, at)
 
 
+def _bids_before(at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> list[tuple[int, int]]:
+    """Board quotes of the pass that holds the close, up to just after it."""
+    span = next((s for s in reversed(spans) if s[0] <= at <= s[1] + sale._AFTER_BOARD_END), None)
+    if span is None:
+        return []
+    return sorted((t, c) for t, c in prices.items() if c > 0 and span[0] <= t <= min(span[1], at + _PRICE_AFTER))
+
+
+def _bids_rose(at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> bool:
+    """Whether live bids climbed during the pass, as opposed to a zero board or the seller's ask on display."""
+    quotes = _bids_before(at, spans, prices)
+    return bool(quotes) and any(c < quotes[-1][1] for _, c in quotes)
+
+
+def _board_confirms(hammer, at: int, spans: list[tuple[int, int]], prices: dict[int, int]) -> bool:
+    """Whether the board bids rose to exactly the hammer by the close."""
+    if not isinstance(hammer, (int, float)) or isinstance(hammer, bool) or hammer <= 0:
+        return False
+    cents = price_to_cents(hammer)
+    quotes = _bids_before(at, spans, prices)
+    reached = [i for i, (t, c) in enumerate(quotes) if c == cents and t >= at - _PRICE_BEFORE]
+    return bool(reached) and any(c < cents for _, c in quotes[:reached[-1]])
+
+
+def _is_statement(quote: str) -> bool:
+    # A lone name ("Beto") is a ring assistant being called, not an announced buyer.
+    return (len(_words(quote).split()) > 1 or bool(_COMPLETED_SALE.search(quote))
+            or bool(sale._CONGRATULATIONS.search(quote)))
+
+
 def resolve(lot: Lot, answer: dict, shown: list[tuple[int, str]], spans: list[tuple[int, int]],
             prices: dict[int, int]) -> Lot | None:
     decisions = []
@@ -103,13 +135,19 @@ def resolve(lot: Lot, answer: dict, shown: list[tuple[int, str]], spans: list[tu
         if at is None or not isinstance(quote, str) or not _cited(quote, at, shown):
             continue
         sold = _DEFINITIVE[item["outcome"]]
-        # Chant phrases ("vendi", "viajou", "vai passar") recur through bidding in some houses;
-        # either outcome needs an explicit confirmation.
-        if item.get("confirmed") is not True:
-            continue
-        # A sale also needs its buyer named, called for or congratulated, a sale stamp,
-        # or a cited statement that the sale is done.
-        if item["outcome"] == "sold" and item.get("buyer") is not True and not _COMPLETED_SALE.search(quote):
+        if sold:
+            # A sale needs its buyer named, called for or congratulated, or a sale stamp, with an
+            # explicit confirmation: chant phrases ("vendi", "viajou", "vendemos") recur through bidding
+            # and an ask that nobody took. Without a buyer, a completed-sale statement counts only when
+            # live bids climbed on the board, and a past-tense amount only when they reached that
+            # amount, which then needs no confirmation.
+            named = item.get("confirmed") is True and item.get("buyer") is True and _is_statement(quote)
+            completed = (item.get("confirmed") is True and _COMPLETED_SALE.search(quote)
+                         and _bids_rose(at, spans, prices))
+            past = _PAST_HAMMER.search(quote) and _board_confirms(item.get("hammer"), at, spans, prices)
+            if not (named or completed or past):
+                continue
+        elif item.get("confirmed") is not True:
             continue
         if sold and (sale._bidding_continued(timestamp, spans, prices) or sale._reoffered(timestamp, spans, prices)):
             continue

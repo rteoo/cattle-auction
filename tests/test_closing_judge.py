@@ -12,7 +12,8 @@ LOT = Lot(lot_number="003", num_animals=12, category="garrote")
 SHOWN = [(5797, "3.600, dou-lhe duas, vendi."), (6123, "Córrego do Lobo, comprou e comprou bom, 3.450."),
          (10254, "O lote 3 é um lote que não vendeu.")]
 SPANS = [(5700, 5800), (6050, 6125)]
-PRICES = {5790: 360000, 6100: 345000, 6120: 345000}
+PRICES = {5790: 360000, 6060: 340000, 6100: 345000, 6120: 345000}
+ASK_ONLY = {6060: 345000, 6100: 345000, 6120: 345000}
 
 
 def _answer(*passes, confirmed=True, buyer=True):
@@ -123,3 +124,57 @@ def test_chant_containing_vendido_is_not_a_completed_sale():
     shown = [*SHOWN, (6123, "O vendido vai viajar por quatro novecentos.")]
     assert resolve(LOT, _answer((2, "sold", "01:42:03", "O vendido vai viajar por quatro novecentos", 3450),
                                 buyer=False), shown, SPANS, PRICES) is None
+
+
+@pytest.mark.parametrize("quote", ["Uma, duas, arrematado.", "E três, vendemos, três mil e quatrocentos e cinquenta. Arrematado."])
+def test_closing_word_without_buyer_or_rising_board_is_chant_on_the_asking_price(quote):
+    shown = [*SHOWN, (6123, quote)]
+    for prices in ({}, ASK_ONLY):
+        assert resolve(LOT, _answer((2, "sold", "01:42:03", quote, 3450), buyer=False), shown, SPANS, prices) is None
+
+
+def test_lone_name_is_not_an_announced_buyer():
+    shown = [*SHOWN, (6123, "Beto")]
+    assert resolve(LOT, _answer((2, "sold", "01:42:03", "Beto", 3450)), shown, SPANS, PRICES) is None
+
+
+def test_two_word_buyer_line_still_counts():
+    shown = [*SHOWN, (6123, "Fazenda Cotó, abrindo suas compras.")]
+    lot = resolve(LOT, _answer((2, "sold", "01:42:03", "Fazenda Cotó, abrindo suas compras", 3450)), shown, SPANS, PRICES)
+    assert lot.sold is True and lot.unit_price == 3450
+
+
+@pytest.mark.parametrize("quote", ["E ela se foi em 3.450 reais.", "Viajou em 3.450.", "e vendi em 3.450 reais"])
+def test_past_tense_hammer_counts_when_the_board_rose_to_it_even_unconfirmed(quote):
+    shown = [*SHOWN, (6123, quote)]
+    lot = resolve(LOT, _answer((2, "sold", "01:42:03", quote, 3450), confirmed=False, buyer=False), shown, SPANS, PRICES)
+    assert (lot.sold, lot.unit_price) == (True, 3450)
+
+
+def test_past_tense_hammer_is_not_a_sale_when_the_board_never_rose_to_it():
+    shown = [*SHOWN, (6123, "E ela se foi em 3.450 reais.")]
+    for prices in ({}, ASK_ONLY, {6060: 340000, 6100: 340000, 6120: 340000}):
+        assert resolve(LOT, _answer((2, "sold", "01:42:03", "E ela se foi em 3.450 reais.", 3450),
+                                    confirmed=False, buyer=False), shown, SPANS, prices) is None
+
+
+def test_past_tense_hammer_is_void_when_bidding_resumed_on_the_board():
+    shown = [*SHOWN, (6100, "Viajou em 3.450.")]
+    prices = {6060: 340000, 6090: 345000, 6120: 350000}
+    assert resolve(LOT, _answer((2, "sold", "01:41:40", "Viajou em 3.450.", 3450), confirmed=False, buyer=False),
+                   shown, SPANS, prices) is None
+
+
+def test_one_word_congratulation_is_a_buyer_signal_unlike_a_lone_name():
+    shown = [*SHOWN, (6123, "Parabéns.")]
+    lot = resolve(LOT, _answer((2, "sold", "01:42:03", "Parabéns", 3450)), shown, SPANS, PRICES)
+    assert lot.sold is True
+
+
+def test_completed_sale_counts_when_bids_rose_even_if_the_hammer_is_off_the_board():
+    shown = [*SHOWN, (6123, "Uma, duas e foi vendido.")]
+    answer = _answer((2, "sold", "01:42:03", "Uma, duas e foi vendido.", 3500), buyer=False)
+    lot = resolve(LOT, answer, shown, SPANS, PRICES)
+    assert lot.sold is True and lot.unit_price is None and lot.price_needs_review
+    for prices in ({}, ASK_ONLY):
+        assert resolve(LOT, answer, shown, SPANS, prices) is None
