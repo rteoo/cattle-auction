@@ -22,6 +22,9 @@ _CITATION_SLACK = 2
 _PRICE_BEFORE = 60
 _PRICE_AFTER = 15
 _MAX_LATER_MENTIONS = 8
+# A sale stated as done, as opposed to chant such as "vou vender, vai viajar".
+_COMPLETED_SALE = re.compile(
+    r"\b(?:foi\s+vendid[oa]s?|arrematad[oa]s?|arrematou|lote\s+vendido|vendid[oa]s?\s*[.!]?\s*$)", re.I)
 
 
 def _words(text: str) -> str:
@@ -65,9 +68,17 @@ def build_request(lot: Lot, windows: list[tuple[int, int, int, int]], primary: l
     return "\n".join(parts), shown
 
 
+def _quoted(quote: list[str], line: list[str]) -> bool:
+    # Models misspell names they copy ("Araqueto" → "Araquinto"); allow one word in eight.
+    allowed = len(quote) // 8
+    return any(sum(a != b for a, b in zip(quote, line[i:i + len(quote)])) <= allowed
+               for i in range(len(line) - len(quote) + 1))
+
+
 def _cited(quote: str, at: int, shown: list[tuple[int, str]]) -> bool:
-    words = _words(quote)
-    return bool(words) and any(abs(t - at) <= _CITATION_SLACK and words in _words(body) for t, body in shown)
+    words = _words(quote).split()
+    return bool(words) and any(abs(t - at) <= _CITATION_SLACK and _quoted(words, _words(body).split())
+                               for t, body in shown)
 
 
 def _closing_price(hammer, at: int, prices: dict[int, int]):
@@ -95,6 +106,10 @@ def resolve(lot: Lot, answer: dict, shown: list[tuple[int, str]], spans: list[tu
         # Chant phrases ("vendi", "viajou", "vai passar") recur through bidding in some houses;
         # either outcome needs an explicit confirmation.
         if item.get("confirmed") is not True:
+            continue
+        # A sale also needs its buyer named, called for or congratulated, a sale stamp,
+        # or a cited statement that the sale is done.
+        if item["outcome"] == "sold" and item.get("buyer") is not True and not _COMPLETED_SALE.search(quote):
             continue
         if sold and (sale._bidding_continued(timestamp, spans, prices) or sale._reoffered(timestamp, spans, prices)):
             continue
