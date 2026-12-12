@@ -198,10 +198,12 @@ def _grid_label(fields: list[str], skipped: set[int], offset: int, price: int | 
         under_weight_heading, after_weight_heading = after_weight_heading, _letters(token) in _WEIGHT_HEADINGS
         if i in skipped or ":" in token or _CURRENCY.fullmatch(token) or _BOARD_DESCRIPTION.match(token):
             continue
+        # The value under a weight heading is the weight; boards that print the label after
+        # the price (PESO | 170 | R$ 3.700,00 | F3 | KG:) carry it later in the row.
+        if under_weight_heading:
+            continue
         if _GRID_LABEL.fullmatch(token) and not (price and token.isdecimal() and price_to_cents(token) == price):
-            # The value under a weight heading is the weight. A board that prints no label
-            # before it has none to read, so abstain rather than file the lot under its weight.
-            return None if under_weight_heading else token
+            return token
     return None
 
 
