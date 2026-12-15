@@ -1,0 +1,15 @@
+# Local development tools for this subsystem.
+[project]
+name = "cattle-auction-dev"
+version = "0"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.6",
+    "ty>=1.0.0",
+]
