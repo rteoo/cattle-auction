@@ -1,7 +1,7 @@
 # cattle-auction
 
 <p align="center">
-  <img src="docs/cattle-auction-icon.svg" width="128" alt="cattle-auction icon">
+  <img src="assets/icon.svg" width="128" height="128" alt="cattle-auction icon">
 </p>
 
 <p align="center">
@@ -549,6 +549,8 @@ checkpoint contract.
 
 The benchmark harness in [`bench/`](bench) compares extraction models against a
 human reference; `benchmark.py` runs a single-video comparison.
+
+## Release
 
 Releases use `release.py`. Run the dry run first to review the proposed
 version and planned checks before creating a release commit or tag:
