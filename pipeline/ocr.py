@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
@@ -88,6 +89,10 @@ def run_ocr(
         reader = RapidOCR(**full_frame_options)
 
     frames = []
+    # Reuse only exact images within this run, where all OCR options match.
+    # Keep references to the finished evidence, never the decoded images.
+    remaining = Counter(item["sha256"] for item in provenance["screenshots"])
+    by_digest = {}
     total = len(screenshots)
 
     with Progress(
@@ -100,10 +105,18 @@ def run_ocr(
     ) as progress:
         task = progress.add_task("Running OCR", total=total, ts="")
 
-        for shot in screenshots:
+        for shot, identity in zip(screenshots, provenance["screenshots"], strict=True):
             progress.update(task, advance=1, ts=shot.timestamp_str)
 
             exists = shot.path.is_file()
+            digest = identity["sha256"]
+            remaining[digest] -= 1
+            if exists and digest in by_digest:
+                if _file_identity(shot.path)["sha256"] != digest:
+                    raise ValueError(f"Screenshot changed or became unreadable during OCR: {shot.path}")
+                frames.append({**by_digest[digest], "path": str(shot.path),
+                               "seconds": shot.seconds, "timestamp": shot.timestamp_str})
+                continue
             raw = None
             method = "missing"
             if exists:
@@ -140,6 +153,10 @@ def run_ocr(
             if preparation is not None:
                 frame["method"] = method
             frames.append(frame)
+            if exists and digest is not None and remaining[digest]:
+                if _file_identity(shot.path)["sha256"] != digest:
+                    raise ValueError(f"Screenshot changed or became unreadable during OCR: {shot.path}")
+                by_digest[digest] = frame
 
     results = _project_text(frames)
     write_json(output_path, results)
