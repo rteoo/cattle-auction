@@ -61,19 +61,20 @@ def test_identical_images_reuse_detections_but_keep_each_observation(monkeypatch
     assert len(reader.calls) == 2
 
 
-def test_duplicate_rewritten_during_ocr_is_not_reused(monkeypatch, tmp_path):
+@pytest.mark.parametrize("changed_index", [0, 1])
+def test_duplicate_rewritten_during_ocr_is_not_reused(monkeypatch, tmp_path, changed_index):
     first, second = tmp_path / "first.jpg", tmp_path / "second.jpg"
     first.write_bytes(b"board")
     second.write_bytes(b"board")
 
     class Reader(_Reader):
         def __call__(self, path):
-            second.write_bytes(b"other")
+            (first, second)[changed_index].write_bytes(b"other")
             return super().__call__(path)
 
     monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.SimpleNamespace(RapidOCR=Reader))
     output = tmp_path / "ocr.json"
-    with pytest.raises(ValueError, match="changed during OCR"):
+    with pytest.raises(ValueError, match="changed or became unreadable during OCR"):
         ocr.run_ocr([Screenshot(0, "00:00:00", first), Screenshot(1, "00:00:01", second)], output)
     assert not output.exists()
 
@@ -157,6 +158,22 @@ class _RegionReader:
     def __call__(self, image):
         self.calls.append(image.shape)
         return self.detections, None
+
+
+def test_identical_board_regions_keep_method_and_mapped_boxes(monkeypatch, tmp_path):
+    shots = [Screenshot(i, f"00:00:0{i}", tmp_path / f"{i}.jpg") for i in range(2)]
+    for shot in shots:
+        shot.path.write_bytes(b"board")
+    box = [[2, 4], [6, 4], [6, 8], [2, 8]]
+    reader = _RegionReader([[box, "LOTE:", 0.9], [box, "04A", 0.9]])
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.SimpleNamespace(RapidOCR=lambda **kw: reader))
+    output = tmp_path / "ocr.json"
+    ocr.run_ocr(shots, output, region=(10, 20, 40, 30))
+    frames = json.loads(output.with_suffix(".meta.json").read_text(encoding="utf-8"))["frames"]
+    assert reader.calls == [(60, 80, 3)]
+    assert [frame["method"] for frame in frames] == ["board_region", "board_region"]
+    assert frames[0]["detections"] == frames[1]["detections"]
+    assert frames[1]["detections"][0]["box"] == [[11, 22], [13, 22], [13, 24], [11, 24]]
 
 
 def test_board_region_scales_and_remaps_boxes_and_invalidates_cache(monkeypatch, tmp_path):

@@ -113,7 +113,7 @@ def run_ocr(
             remaining[digest] -= 1
             if exists and digest in by_digest:
                 if _file_identity(shot.path)["sha256"] != digest:
-                    raise ValueError(f"Screenshot changed during OCR: {shot.path}")
+                    raise ValueError(f"Screenshot changed or became unreadable during OCR: {shot.path}")
                 frames.append({**by_digest[digest], "path": str(shot.path),
                                "seconds": shot.seconds, "timestamp": shot.timestamp_str})
                 continue
@@ -155,7 +155,7 @@ def run_ocr(
             frames.append(frame)
             if exists and digest is not None and remaining[digest]:
                 if _file_identity(shot.path)["sha256"] != digest:
-                    raise ValueError(f"Screenshot changed during OCR: {shot.path}")
+                    raise ValueError(f"Screenshot changed or became unreadable during OCR: {shot.path}")
                 by_digest[digest] = frame
 
     results = _project_text(frames)
